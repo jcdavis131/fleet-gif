@@ -285,7 +285,7 @@ The encoder is hand-written GIF89a, no image crate:
    `append cell=N (agent/lane) at x,y frames=+2 bytes_added=B total=T`.
 
 Measured (2026-12-17, synthetic 12-lane fleet, 20 appends):
-**203–209 B added per check-in** (header ≈90 B + cell ≈115 B after
+**~356–380 B added per same-band check-in** (triage-count header + cell after
 LZW), median process wall ~8 ms; full render 5,853 B / ~23 ms
 median over 20 runs (process spawn dominates; CPU is ~ms). The file
 is rewritten whole each append (read-modify-write), so append cost
@@ -310,7 +310,7 @@ the conductor); `printf` append with `date +%s`; build renderer if
 missing/stale (`rustc` from PATH or `~/.cargo/bin`); optional
 `MICRO=1` echo of the micro code; `ARCH=1` board instead of grid;
 `exec` the append. End-to-end measured: **6.6 ms median, 8.6 ms p90**
-over 30 check-ins on an 8-lane fleet, +200 B GIF each.
+over 30 check-ins on an 8-lane fleet, +~360 B GIF each.
 `update.sh` is build-if-needed + full render (compaction).
 
 ## 4. Fine mechanics — flowchart board (`flowchart.py`, 240 lines)

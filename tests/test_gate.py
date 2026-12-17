@@ -14,7 +14,7 @@ RED = (210, 35, 35)
 
 def header(gif):
     im = Image.open(gif); im.seek(im.n_frames - 1)
-    return im.convert("RGB").getpixel((5, 5))
+    return im.convert("RGB").getpixel((1, 12))  # header bg, clear of counts/title/stamp
 
 def main():
     td = tempfile.mkdtemp(prefix="fleet-gate-", dir=ROOT)

@@ -14,11 +14,26 @@ Agent fleets fail by invisibility: stalled lanes, silent blocks, and
 "needs a human" asks buried in chat. fleet-gif makes the fleet one
 glanceable image:
 
-- **One cell per agent+lane.** Green working (pulses), blue done,
-  orange blocked, red needs-human (flashes), magenta failed.
-- **Header is triage.** Green = all clear, yellow = blocked/stalled,
-  red = a human is needed or a lane failed. Read the header first;
-  only red interrupts you.
+- **Triage first, visualization second.** The header answers, in order:
+  who needs me (`!n`), what's failed/blocked (`Fn Bn`), what's moving
+  (`Wn`), what's done (`Dn`), what's stale (`Sn`) — plus a `HHMMZ`
+  freshness stamp. Green = all clear, yellow = blocked/stalled,
+  red = a human is needed or a lane failed.
+- **Sorted by urgency, not activity.** Cells order
+  `needs_human → failed → blocked → stale working → working → done`;
+  completions never bury problems. A check-in that moves a lane between
+  bands compacts (full re-sort); same-band updates stay micro-append.
+- **Blocked ≠ needs-human, by shape not just color.** Needs-human =
+  double frame + `!` (waiting on *you*); blocked = pause bars + hatch
+  (waiting on someone else); failed = X; stale = dotted frame + `S`.
+  Glyphs are distinct per status in every theme.
+- **First frame counts.** Frame 0 (held longest) is the whole story —
+  header counts + urgency-sorted cells, steady, no pulse/flash inversion —
+  so a static thumbnail or animation-off view still triages. Animation
+  only reinforces.
+- **Scale.** Past 24 lanes, done collapses to one `D<n>` summary cell;
+  needs/failed/blocked/stale are never collapsed. Past 60 display cells,
+  excess fresh working collapses too.
 - **Stall detection is free.** A `working` lane silent >15 min turns
   yellow `S`, >60 min magenta `S`. No heartbeat daemon — the age of
   the last check-in *is* the signal.
@@ -27,7 +42,8 @@ glanceable image:
   mistakes by appending, never by editing history.
 - **Updates are micro-frames.** Each check-in appends only two small
   GIF sub-rectangles (header strip + changed cell, disposal=keep)
-  before the trailer: **~200 bytes, ~7 ms, no full redraw.** The GIF
+  before the trailer: **~360 bytes, no full redraw** (triage header
+  counts cost ~150 B over the old tick strip; measured below). The GIF
   plays back as the fleet evolving. A periodic compaction re-render
   collapses the stack back to a clean 4-frame loop.
 - **Architecture flowchart board.** Describe any system as JSON
@@ -127,14 +143,14 @@ decisions/blockers/failures reach the human, in words.
 
 | operation | cost | vs alternative |
 |---|---|---|
-| check-in end-to-end (`checkin.sh`, 30 runs) | **6.6 ms median**, +200 B GIF, ~93–133 B JSONL | prose status msg ~71 B / 19 tok, no state |
-| grid append frame pair | 203–209 B, ~8 ms process | full rewrite 5,853 B (12 lanes), 23 ms |
+| check-in end-to-end (`checkin.sh`) | +~360 B GIF, ~93–133 B JSONL | prose status msg ~71 B / 19 tok, no state |
+| grid append frame pair | ~356–380 B (triage header + cell) | full rewrite ~7.6 KB (12 lanes) |
 | flowchart update (840×686, 40 cells) | 2,095–2,249 B, 32–93 ms | full rewrite 76,156 B, 463 ms (~36×) |
 | idle | **0** — no daemon, no network, no polling | dashboards/servers |
 | binary | 393 KB stripped, zero dependencies | — |
 
 Kill criteria (if overhead ever exceeds these, the tool is motion,
-not progress): append >300 B or >50 ms median; flowchart update
+not progress): append >450 B or >50 ms median; flowchart update
 >5% of base bytes; <80% of lanes checking in at start+terminal over
 a week of real use; leads forwarding prose instead of rollups.
 Full benchmark tables and honesty caveats:
@@ -161,7 +177,8 @@ Custom colors, cell size/cols/gap, header on/off, status glyphs — see
   checkin.sh writes canonical rows (quotes escaped); hand-written JSONL
   with reordered/duplicate keys can confuse the extractor — bad rows
   render red, never green.
-- Fixed 4-column grid; >~40 lanes makes a tall GIF (still small).
+- 4-column grid by default (theme-configurable); done/working collapse
+  at scale (above), exceptions always individual.
   Cell numbers are drawn for up to 999 lanes.
 - Concurrent check-ins serialize with `flock`; lock timeout/missing
   flock spools the row (`checkins.spool.jsonl`, exit 3), never drops it.
@@ -191,13 +208,20 @@ Healthchecks.io (dead-man switches), OpenTelemetry + Langfuse
 (traces/evals), tmux/agent status bars, and CI badges all solve
 adjacent problems with servers, SDKs, or terminal UI. fleet-gif's
 niche is narrower: a serverless, file-shaped triage image updated by
-~200-byte partial GIF frames, readable anywhere an image renders.
+~360-byte partial GIF frames, readable anywhere an image renders.
 It does not page, trace, dispatch, or command agents. See
 [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 
+## The 3-second test
+
+North star: someone unfamiliar, no legend, 3 seconds, first frame only —
+can they say what requires attention? Proxy checks in `tests/test_grid.py`
+assert frame 0 carries the red header, counts, and the top exception cell;
+that is **not** a human study. To run the real test: show `assets/demo.gif`
+paused on frame 0 (or a thumbnail) to a fresh viewer for 3 s and ask
+"who needs you, what's blocked, what's still moving?" Pass = all three
+counts right. Report failures as bugs.
+
 ## License
 
-Pending maintainer decision — see
-[docs/LICENSE-OPTIONS.md](docs/LICENSE-OPTIONS.md) (Apache-2.0
-recommended). No license file yet means default copyright; don't
-redistribute until one lands.
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

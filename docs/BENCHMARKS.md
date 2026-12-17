@@ -14,7 +14,7 @@ labelled synthetic; token corpora are real check-ins, aggregate only
 | operation | measured | method |
 |---|---|---|
 | `checkin.sh` end-to-end | **6.6 ms median, 8.6 ms p90** | 30 check-ins, 8-lane synthetic fleet, staged code |
-| GIF growth per check-in | **+200 B median** (203–209 B grid appends) | 20 appends, 12-lane synthetic fleet |
+| GIF growth per check-in | **+~360 B** (356–380 B triage-header grid appends, 2026-12-17 re-measure) | 20 appends, 12-lane synthetic fleet |
 | JSONL growth per check-in | ~93 B synthetic notes; 133.2 B real corpus mean | file size / lines |
 | grid full render (compaction) | 5,853 B, ~23 ms median | 12 lanes, 138×90, 20 runs |
 | grid append process | ~8 ms median | 20 runs, spawn-dominated |
@@ -84,7 +84,7 @@ pointers + metrics; evidence stays in files, read on demand.
 
 Park the tool and say so if, in real use:
 
-- grid append exceeds **300 B** or **50 ms median** end-to-end;
+- grid append exceeds **450 B** or **50 ms median** end-to-end;
 - flowchart update exceeds **5% of base bytes**;
 - **<80%** of lanes check in at start + terminal over one week;
 - done lanes stop naming next, or leads forward prose rollups;

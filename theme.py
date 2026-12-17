@@ -71,6 +71,15 @@ def load(spec=None):
         raise SystemExit("glyphs must be single letters (a11y: color never only signal)")
     if len(set(g.upper() for g in glyphs)) != len(glyphs):
         raise SystemExit("glyphs must be distinct per status (a11y)")
+    # semantic: status colors must be pairwise distinct, and the triage
+    # distinction needs_human vs blocked can never collapse to one color;
+    # header alert/ok likewise. Glyphs already enforced distinct above.
+    _st = ["working","done","blocked","failed","needs_human","stalled"]
+    _vals = [rgb(t["colors"][k]) for k in _st]
+    if len(set(_vals)) != len(_vals):
+        raise SystemExit("status colors must be pairwise distinct (semantic themes)")
+    if rgb(t["colors"]["header_alert"]) == rgb(t["colors"]["header_ok"]):
+        raise SystemExit("header_alert must differ from header_ok")
     # contrast: ink on bg >= 4.5 (WCAG AA text)
     def lum(c):
         f = lambda v: (v/255/12.92 if v/255 <= 0.03928 else ((v/255+0.055)/1.055)**2.4)

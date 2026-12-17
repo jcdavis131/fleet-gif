@@ -136,12 +136,14 @@ def render(out_paths):
         img = Image.new("RGB", (width, height), BG)
         d = ImageDraw.Draw(img)
         d.rectangle([0, 0, width, HEADER_H - 4], fill=header)
-        rollup = " ".join(f"{s[0]}{counts[s]}" for s in
-                          ("working", "done", "blocked", "failed", "needs_human")
-                          if counts.get(s))
+        _labs = (("needs_human","!NEEDS"),("failed","FAILED"),("blocked","BLOCKED"),
+                 ("working","WORKING"),("done","DONE")) if width >= 720 else \
+                (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
+        rollup = "  ".join(f"{lab}{counts.get(s,0)}" if len(lab)==1 else f"{lab} {counts.get(s,0)}"
+                           for s, lab in _labs)
         d.text((10, 8), MAP.get("title", "PIPELINE BOARD"),
                font=font(17, True), fill=(255, 255, 255))
-        d.text((width - 150, 10), rollup, font=font(15, True), fill=(255, 255, 255))
+        d.text((width - 10 - d.textlength(rollup, font=font(13, True)), 10), rollup, font=font(13, True), fill=(255,255,255))
         d.text((10, HEADER_H - 16), time.strftime("as of %H:%MZ", time.gmtime())
                + (f" ERRORS={ERRORS}" if ERRORS else ""), font=font(9), fill=(255,255,255))
         y = HEADER_H
@@ -156,6 +158,17 @@ def render(out_paths):
                 if c["status"] == "needs_human" and frame % 2:  # flash
                     col = (245, 245, 245)
                 d.rounded_rectangle([x, y, x + CELL_W, y + CELL_H], 7, fill=col)
+                _ink0 = (0,0,0) if sum(col) > 380 else (255,255,255)
+                if c["status"] == "needs_human":  # double frame + !! = waiting on YOU
+                    d.rounded_rectangle([x+1,y+1,x+CELL_W-1,y+CELL_H-1],7,outline=_ink0,width=3)
+                    d.rounded_rectangle([x+5,y+5,x+CELL_W-5,y+CELL_H-5],5,outline=_ink0,width=1)
+                    d.text((x+CELL_W-24,y+3),"!!",font=font(14,True),fill=_ink0)
+                elif c["status"] == "blocked":  # pause bars = waiting on someone else
+                    for bx in (x+CELL_W-22, x+CELL_W-14):
+                        d.rectangle([bx,y+5,bx+4,y+19],fill=_ink0)
+                elif c["status"] == "failed":
+                    d.line([x+CELL_W-22,y+5,x+CELL_W-8,y+19],fill=_ink0,width=3)
+                    d.line([x+CELL_W-8,y+5,x+CELL_W-22,y+19],fill=_ink0,width=3)
                 _f = lambda v: (v/255/12.92 if v/255 <= 0.03928 else ((v/255+0.055)/1.055)**2.4)
                 _L = 0.2126*_f(col[0]) + 0.7152*_f(col[1]) + 0.0722*_f(col[2])
                 ink = (0,0,0) if (_L+0.05)/0.05 >= 1.05/(_L+0.05) else (255,255,255)

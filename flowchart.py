@@ -140,6 +140,18 @@ def draw_cell(d, x, y, c):
     col = COLORS.get(c["status"], COLORS["failed"])
     ink = _ink_on(col)
     d.rounded_rectangle([x, y, x + CELL_W, y + CELL_H], 7, fill=col)
+    # shape language: needs=thick double frame+!! (you), blocked=pause bars
+    # (someone else), failed=X. Color never the only signal.
+    if c["status"] == "needs_human":
+        d.rounded_rectangle([x+1, y+1, x+CELL_W-1, y+CELL_H-1], 7, outline=ink, width=3)
+        d.rounded_rectangle([x+5, y+5, x+CELL_W-5, y+CELL_H-5], 5, outline=ink, width=1)
+        d.text((x+CELL_W-24, y+3), "!!", font=font(14, True), fill=ink)
+    elif c["status"] == "blocked":
+        for bx in (x+CELL_W-22, x+CELL_W-14):
+            d.rectangle([bx, y+5, bx+4, y+19], fill=ink)
+    elif c["status"] == "failed":
+        d.line([x+CELL_W-22, y+5, x+CELL_W-8, y+19], fill=ink, width=3)
+        d.line([x+CELL_W-8, y+5, x+CELL_W-22, y+19], fill=ink, width=3)
     d.text((x + 8, y + 4), c["component"][:24], font=font(13, True), fill=ink)
     d.text((x + 8, y + 21), str(c.get("metric", ""))[:24], font=font(12, True), fill=ink)
     d.text((x + 8, y + 38), str(c.get("bar", ""))[:26], font=font(10), fill=ink)
@@ -161,8 +173,12 @@ def draw_header(d, spec, w):
     d.text((10, 8), spec.get("title", "NO DATA")[:64], font=font(16, True), fill=_ink_on(col))
     stamp = time.strftime("as of %H:%MZ", time.gmtime(spec.get("_as_of", time.time()))) + (" STALE/ERROR" if stale or spec.get("_errors") else "")
     d.text((10, HEADER_H - 16), stamp, font=font(9), fill=_ink_on(col))
-    roll = " ".join(f"{THEME['glyphs'].get(s, s[0].upper())}{counts[s]}" for s in
-                    ("working", "done", "blocked", "failed", "needs_human") if counts.get(s))
+    # triage order, words not just glyphs: who needs me, blocked, moving, done
+    _labs = (("needs_human","!NEEDS"),("failed","FAILED"),("blocked","BLOCKED"),
+             ("working","WORKING"),("done","DONE")) if w >= 720 else \
+            (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
+    roll = "  ".join(f"{lab}{counts.get(s,0)}" if len(lab)==1 else f"{lab} {counts.get(s,0)}"
+                     for s, lab in _labs)
     d.text((w - 10 - d.textlength(roll, font=font(14, True)), 9), roll,
            font=font(14, True), fill=_ink_on(col))
     return counts

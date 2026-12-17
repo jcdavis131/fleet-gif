@@ -19,7 +19,15 @@ try:
     open(jl, "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
     out = subprocess.run([binp, jl, gif, "1797523038"], check=True,
                          capture_output=True, text=True).stdout
-    assert "cells=12 138x90 frames=4" in out, out
+    assert "cells=12 display=12 170x94 frames=4" in out, out
+    assert "triage=!2 F2 B2 W3 D3 S0" in out, out  # header counts, triage order
+    # urgency sort: needs first, done last, regardless of input order
+    lines=[l for l in out.splitlines() if l.startswith("demo/")]
+    assert lines[0].split()[1]=="needs_human" and lines[-1].split()[1]=="done", lines
+    # first frame alone = whole story: red header + exception cell top-left
+    _im=Image.open(gif); _im.seek(0); _rgb=_im.convert("RGB")
+    assert _rgb.getpixel((1,12))==(210,35,35)
+    assert _rgb.getpixel((22,28))==(210,35,35), _rgb.getpixel((22,28))  # needs cell fill
     base = os.path.getsize(gif)
 
     def checkin(lane, status, ts):
@@ -30,19 +38,26 @@ try:
                            check=True, capture_output=True, text=True).stdout
         return int(o.split("bytes_added=")[1].split()[0])
 
-    deltas = [checkin("lane-4", "done", 1797523100),   # was needs_human (red)
-              checkin("lane-5", "done", 1797523160)]   # was failed (magenta)
-    assert all(0 < x < 300 for x in deltas), deltas  # micro vs full rewrite
+    # same-band update stays micro-append (order unchanged)
+    delta = checkin("lane-1", "working", 1797523100)
+    assert 0 < delta < 400, delta
     im = Image.open(gif)
-    assert im.n_frames == 8, im.n_frames  # 4 full + 2x(header+cell)
-    for i in range(4, 8):
+    assert im.n_frames == 6, im.n_frames  # 4 full + header+cell
+    for i in range(4, 6):
         im.seek(i)
         assert im.disposal_method == 1, (i, im.disposal_method)
         x0, y0, x1, y1 = im.tile[0][1]
-        assert x1 - x0 <= 138 and y1 - y0 <= 24, im.tile[0][1]
-    im.seek(7); rgb = im.convert("RGB")
-    # lane-4 cell (col3,row0: x=104..136,y=12..36) now done-blue; other red lanes remain
-    assert rgb.getpixel((120, 24)) == (45, 95, 180), rgb.getpixel((120, 24))
+        assert x1 - x0 <= 170 and y1 - y0 <= 24, im.tile[0][1]
+    # urgency move (needs_human -> done) re-sorts: compaction, never wrong-cell paint
+    open(jl, "a").write(json.dumps(
+        {"agent": "demo", "lane": "lane-4", "status": "done",
+         "note": "resolved", "ts": 1797523160}) + "\n")
+    o = subprocess.run([binp, "append", jl, gif, "demo", "lane-4", "1797523160"],
+                       check=True, capture_output=True, text=True)
+    assert "triage=!1" in o.stdout, o.stdout
+    im = Image.open(gif); assert im.n_frames == 4, im.n_frames  # compacted
+    im.seek(0); rgb = im.convert("RGB")
+    assert rgb.getpixel((22, 34)) == (210, 35, 35)  # remaining needs still top-left
     # stall: working silent >900s amber header, >3600s magenta S cell
     sjl, sgif = os.path.join(d, "s.jsonl"), os.path.join(d, "s.gif")
     open(sjl, "w").write(json.dumps(
@@ -59,7 +74,17 @@ try:
     o = subprocess.run([binp, sjl, sgif, "1000"], check=True,
                        capture_output=True, text=True).stdout
     assert "red=true" in o, o
-    print(f"test_grid PASS full {base}B; append deltas {deltas}B; "
+    # scale: 40 lanes -> done collapses to one summary, exceptions stay individual
+    rows = ([{"agent":"a","lane":f"done-{i}","status":"done","note":"x","ts":1797523000} for i in range(30)]
+        + [{"agent":"a","lane":f"work-{i}","status":"working","note":"x","ts":1797523000} for i in range(5)]
+        + [{"agent":"a","lane":f"block-{i}","status":"blocked","note":"x","ts":1797523000} for i in range(3)]
+        + [{"agent":"a","lane":f"need-{i}","status":"needs_human","note":"x","ts":1797523000} for i in range(2)])
+    open(sjl,"w").write("\n".join(json.dumps(r) for r in rows)+"\n")
+    o = subprocess.run([binp, sjl, sgif, "1797523038"], check=True,
+                       capture_output=True, text=True).stdout
+    assert "cells=40 display=11" in o and "triage=!2 F0 B3 W5 D30" in o, o
+    assert "fleet/done done" in o and "x30" in o, o
+    print(f"test_grid PASS full {base}B; append delta {delta}B; triage sort/counts/first-frame; "
           "disposal=1 partials; stall; needs_human")
 finally:
     shutil.rmtree(d, ignore_errors=True)
