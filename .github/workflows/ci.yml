@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Pillow (flowchart/grid tests)
+        run: pip install pillow
+      - name: Build grid renderer (zero crates)
+        run: rustc -O -o fleet-gif main.rs
+      - name: Tests (hermetic, synthetic state)
+        run: FLEET_GIF_BIN=$PWD/fleet-gif ./tests/run_all.sh
+      - name: Demo assets regenerate from synthetic examples
+        run: |
+          ./fleet-gif examples/checkins.jsonl /tmp/demo.gif 1797523500
+          python3 flowchart.py render examples/flowchart.spec.json /tmp/board.gif
+          python3 flowchart.py update examples/flowchart.spec.json /tmp/board.gif "cur done 87"

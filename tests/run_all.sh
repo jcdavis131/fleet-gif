@@ -1,0 +1,13 @@
+#!/bin/sh
+# All tests. Grid test builds main.rs (rustc) unless FLEET_GIF_BIN set.
+# Python tests need Pillow (flowchart/grid) only; micro/codec are stdlib.
+set -e; cd "$(dirname "$0")/.."
+export FLEET_LANES="$PWD/examples/micro-lanes.json"  # synthetic example registry
+python3 tests/test_micro.py
+python3 tests/test_codec.py
+python3 tests/test_flowchart.py
+python3 tests/test_grid.py
+python3 tests/test_theme.py
+python3 tests/test_panel.py
+python3 tests/test_gate.py
+echo "ALL PASS"

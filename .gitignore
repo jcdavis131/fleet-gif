@@ -1,0 +1,21 @@
+# built binary + local fleet state (never commit real check-ins)
+fleet-gif
+.fleet-gif.lock
+checkins.jsonl
+archive-*.jsonl
+fleet.gif
+arch-fleet.gif
+flowchart.gif
+*.gif.state.json
+__pycache__/
+.tmp-test/
+.bench-scratch/
+checkins.spool.jsonl
+*.spool.jsonl
+.render-spool
+micro-lanes.json
+micro-lanes.json.lock
+*.lock
+
+fleet-panel-*/
+tmp*/

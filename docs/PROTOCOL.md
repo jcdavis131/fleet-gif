@@ -1,0 +1,119 @@
+# Fleet hierarchy + micro-language protocol
+
+Rule: done → plan next → execute, never stop/idle. Below the chief,
+near-zero tokens: invented micro-language, fewest bytes/tokens.
+Only decisions / blockers / failures escalate, in words.
+
+## Hierarchy
+
+```
+5 human            decisions only, words
+4 chief            words to human; micro below
+3 department lead  rollups + escalations
+2 program lead     rollups, routes blockers (conductor)
+1 project lead     owns lanes, plans next on done
+0 worker           executes, micro check-ins
+```
+
+Each level talks only to the level above/below. A level never
+forwards raw worker chatter up: it forwards a rollup count, plus
+escalations (`?` decision, `b` blocker it cannot clear, `f` fail).
+
+## The loop (every lane, no idle)
+
+1. `0w:xx` working (check in at start, then ≤15 min).
+2. On done: `0d:xx=<metric>>yy` — done MUST name next lane `yy`.
+   Project lead confirms/redirects; worker starts it same turn.
+3. No next known → propose a question lane: `0q:xx` + spawn a
+   proactive-question lane (question + answer with evidence +
+   metric, or the lane dies). Motion without a metric = kill.
+4. Blocked: `0b:xx!<blocker-slug>`; lead clears or escalates `^`.
+5. Failed: `0f:xx!<why-slug>`; lead turns it into a rework lane.
+6. Needs human: escalates level by level to chief, who asks in
+   words with a named default. Nobody below chief pings the human.
+
+## Status verbs (tracking only — does not dispatch/control agents)
+
+| verb | char | meaning |
+|---|---|---|
+| `working` | `w` ▶️ | progressing; check in ≥ every ~15 min |
+| `done` | `d` ✅ | finished + evidence; must name next |
+| `blocked` | `b` ⛔ | cannot progress; slug = blocker |
+| `failed` | `f` 💥 | failed/killed; slug = honest why |
+| `needs_human` | `?` 🙋 | human decision/sign-in/word required |
+| next-planned | `n` ⏭️ | next lane named |
+| question | `q` 💡 | proactive-question lane |
+
+Emoji is display-only (2–4 tokens, 3–6 bytes each); wire is ASCII.
+Legacy status name `needs_human` is accepted everywhere
+`needs_human` is.
+
+## v1 byte-minimal wire (disk/GIF form, `micro.py`)
+
+```
+<level><status>:<lane>[=<metric>][><next>][!<ask>]
+lane    2-char base36 code, pre-registered in micro-lanes.json
+        (read-only at encode/decode; `micro.py register <lane>` explicit)
+metric  bare value (87%) or k:v pairs (p:1511,r:364)
+rollup  <level>:<n>w<n>d<n>b<n>f<n>?     e.g. 1:3w2d1b
+escalate ^<target><status>:<lane>!<ask>  e.g. ^4?:oa!license
+```
+
+## v2 token-minimal wire (agent form, `codec.py`)
+
+Bytes ≠ tokens: punctuation fragments under BPE, common words are
+1 token, spaces merge. Measured in docs/BENCHMARKS.md.
+
+```
+oa done 87 oc            check-in: lane status metric next
+of b paths               blocked + slug
+w3 d2 b1                 rollup counts
+? license                escalate a decision
+oa G agr M 85 K 85 N oc  task: goal, metric bar, kill line, next
+```
+
+Level is implicit from channel; add `L<n>` only out of band.
+Dictionary (`micro-dict.json`) abbreviates only ≥5-char frequent
+domain words; new entries need corpus frequency ≥20.
+
+## Task grammar (goal → executable lane)
+
+Every lane brief below chief = one task line + file pointers:
+
+```
+<lane> G <outcome> M <metric bar> K <kill threshold> N <next lane>
+F <owned files>  X <gates>  E <evidence path>
+```
+
+G is outcome, not activity. M/K numeric or the lane does not run.
+Progress = metric movement; motion without metric = kill at rollup.
+
+## Tooling
+
+```sh
+python3 micro.py enc 0 done agreement 87% spec   # 0d:oa=87%>oc
+python3 micro.py dec '0d:oa=87%>oc'              # JSON
+python3 micro.py show '0d:oa=87%>oc'             # ✅ agreement done =87% ⏭️spec
+python3 micro.py rollup 1 working working done blocked
+./checkin.sh --micro '0d:oa=87%>oc' my-agent     # decode -> JSONL + GIF
+MICRO=1 ./checkin.sh my-agent lane done "note"   # also prints micro code
+python3 codec.py chk agreement done 87 spec      # oa done 87 oc
+python3 codec.py task agreement agreement 85 85 spec
+```
+
+## Brief snippet (paste into any worker brief)
+
+```
+Fleet: check in micro only. Start 0w:<lane>, done 0d:<lane>=<metric>><next>,
+blocked 0b:<lane>!<slug>, failed 0f:<lane>!<slug>. Done must name next;
+no next = propose question lane. Escalate only ?/b/f.
+```
+
+## Honest limits + kill criterion
+
+- Metric/ask slugs lose nuance by design; evidence lives in lane
+  report files, micro only points at state.
+- Registry is a shared file: concurrent first-use can race;
+  pre-register lanes at dispatch.
+- Kill: leads forwarding prose, or done lanes stop naming next,
+  means the protocol is motion — chief audits rollup vs JSONL weekly.

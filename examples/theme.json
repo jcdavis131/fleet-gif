@@ -1,0 +1,5 @@
+{
+  "preset": "colorblind",
+  "layout": {"grid_cols": 4},
+  "glyphs": {"working": "W", "done": "D", "blocked": "B", "failed": "F", "needs_human": "N", "stalled": "S"}
+}
