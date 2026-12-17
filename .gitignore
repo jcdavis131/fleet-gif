@@ -19,3 +19,5 @@ micro-lanes.json.lock
 
 fleet-panel-*/
 tmp*/
+
+!examples/micro-lanes.json
