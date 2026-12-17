@@ -21,3 +21,4 @@ fleet-panel-*/
 tmp*/
 
 !examples/micro-lanes.json
+!examples/checkins.jsonl

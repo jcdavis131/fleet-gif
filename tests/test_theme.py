@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Theme: presets, config merge, Rust/Python parity, render+append behavior."""
-import json, os, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 import theme
@@ -38,7 +38,11 @@ for name in theme.PRESETS:
 with tempfile.TemporaryDirectory(dir=HERE) as d:
     gif, cfg = os.path.join(d, "f.gif"), os.path.join(d, "theme.json")
     json.dump({"preset": "colorblind", "layout": {"grid_cols": 2, "grid_cell_w": 48}}, open(cfg, "w"))
-    ex = os.path.join(HERE, "examples", "checkins.jsonl")
+    ex = os.path.join(d, "checkins.jsonl")
+    now = int(time.time())
+    with open(ex, "w") as fh:
+        for i, (lane, st) in enumerate([("ingest","done"),("curate","working"),("agreement","done")]):
+            fh.write(json.dumps({"agent":"demo","lane":lane,"status":st,"note":"synthetic","ts":now-120+i*60})+"\n")
     r = subprocess.run([bin_, "--theme", cfg, ex, gif], capture_output=True, text=True, check=True)
     assert "102x" in r.stdout, r.stdout
     pal = open(gif, "rb").read()[13:16]
