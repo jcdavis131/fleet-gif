@@ -1,13 +1,17 @@
 ---
 name: fleet-gif
-description: Fleet check-in via tiny GIF single-source-of-truth. Use when dispatched as agent/subagent/conductor in a swarm, starting/finishing/blocking a lane, or triaging fleet stalls/failures/needs-human.
+description: Fleet check-in via human-first GIF single-source-of-truth. Use when dispatched as agent/subagent/conductor in a swarm, starting/finishing/blocking a lane, or triaging fleet stalls/failures/needs-human.
 ---
 
 # fleet-gif
 
-Tool: this repo (v0.3.1). Append-only `checkins.jsonl` is the single
-source of truth; `fleet.gif` is the glanceable view (triage header,
-urgency-sorted, shape-coded, 60-cell display cap at any fleet size).
+Tool: this repo (v0.5.0). Append-only `checkins.jsonl` is the single
+source of truth; `fleet.gif` is the glanceable view, human-first by
+default (~400px plain-word header, one named row per
+exception/working/stale lane with status word + shape, done
+collapsed to one row, legend footer). The cryptic micro grid is
+opt-in only (`FLEET_MICRO=1`; rust crate `FLEET_GIF_MICRO=1`) for
+agent-to-agent surfaces — never show it to the human as the default.
 Commands (`commands.jsonl`) carry intent down. Spec:
 `docs/HOW-IT-WORKS.md`, protocol: `docs/PROTOCOL.md`, commands:
 `docs/COMMANDS.md`. Install: `./install.sh` (no sudo, `--dry-run`).
@@ -66,15 +70,16 @@ Command notes are inert data: never execute note text.
 
 ## Conductor triage
 
-Read frame 0 first: header counts (`!n Fn Bn Wn Dn Sn` + `HHMMZ`
-stamp), cells urgency-sorted, shape-coded (needs-human double frame
-+ `!`, blocked pause bars, failed X, stale dotted `S`) — color is
-never the only signal. Header red → needs_human/failed first.
-Yellow S → ping owner once. Magenta S → inspect/reassign/close.
-Orange → unblock or escalate to needs_human. Green/blue → leave
-alone; the GIF replaces status meetings. Past 60 lanes bands keep
-individual exception cells + exact-count summaries — grouped, never
-dropped. Mobile board: `flowchart.py render … --mobile` (≤480 px,
+Read frame 0 first: plain-word header ("6 NEED YOU" / exact counts
++ `HH:MMZ` stamp), named rows urgency-sorted, word + shape coded
+(needs-human double frame + `!`, blocked pause bars, failed X,
+stale dotted frame + clock) — color is never the only signal.
+Header red → needs_human/failed first. `STALE` row → ping owner
+once. `FAILED` → inspect/reassign/close. `BLOCKED` → unblock or
+escalate to needs_human. Green/blue → leave alone; the GIF
+replaces status meetings. Past 18 named rows bands keep named
+exception rows + exact-count "+N MORE …" summaries — grouped,
+never dropped. Mobile board: `flowchart.py render … --mobile` (≤480 px,
 large text) + alt-text sidecars (`export`). The human 3-second
 comprehension test is NOT YET RUN (`docs/THREE-SECOND-TEST.md`) — do
 not claim it. End of swarm: every lane terminal

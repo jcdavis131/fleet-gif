@@ -314,7 +314,7 @@ with tempfile.TemporaryDirectory() as d:
     assert badge["label"].startswith("!1") and \
         badge["counts"]["needs_human"] == 1 and \
         badge["counts"]["done"] == 0, badge
-    # grid consumer (main.rs)
+    # fleet GIF consumer (main.rs, human-first default)
     grid = os.environ.get("FLEET_GIF_BIN")
     if not grid:
         grid = os.path.join(d, "fleet-gif-grid")
@@ -340,14 +340,28 @@ with tempfile.TemporaryDirectory() as d:
     assert r.returncode == 0, r.stderr[-2000:]
     core = os.path.join(ROOT, "rust", "target", "release",
                         "fleet-gif-core")
+    # human-first: plain-word header, never the coded "!1 … D0"
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("FLEET_MICRO", "FLEET_GIF_MICRO")}
     r = subprocess.run([core, "render", k1out,
                         os.path.join(d, "k1-core.gif"), now_s],
-                       capture_output=True, text=True)
-    assert r.returncode == 0 and "!1" in r.stdout and "D0" in r.stdout, \
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0 and "NEEDS YOU 1" in r.stdout and \
+        "DONE 0" in r.stdout and "!1" not in r.stdout, \
         (r.stdout, r.stderr)
+    human_bytes = os.path.getsize(os.path.join(d, "k1-core.gif"))
+    # micro opt-in (rust crate env): same state, smaller coded GIF
+    r = subprocess.run([core, "render", k1out,
+                        os.path.join(d, "k1-core-micro.gif"), now_s],
+                       capture_output=True, text=True,
+                       env={**env, "FLEET_GIF_MICRO": "1"})
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert os.path.getsize(os.path.join(d, "k1-core-micro.gif")) \
+        < human_bytes
     r = subprocess.run([core, "watch", k1out, "--once", "--no-render",
-                        "--now", now_s], capture_output=True, text=True)
-    assert r.returncode == 0 and "ALERT !1" in r.stdout and \
+                        "--now", now_s], capture_output=True, text=True,
+                       env=env)
+    assert r.returncode == 0 and "ALERT NEEDS YOU 1" in r.stdout and \
         "ACT worker-1/ingest needs_human" in r.stdout, \
         (r.stdout, r.stderr)
 

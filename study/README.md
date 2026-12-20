@@ -5,8 +5,12 @@ the pre-registered protocol in
 [../docs/THREE-SECOND-TEST.md](../docs/THREE-SECOND-TEST.md) runnable
 end to end; it does not run it, recruit anyone, or support any human
 comprehension claim. Machine proxy tests
-(`tests/test_scale_3sec.py`, `tests/test_proxy_hardening.py`) check
-preconditions only.
+(`tests/test_human_legibility.py`, `tests/test_scale_3sec.py`,
+`tests/test_proxy_hardening.py`) check preconditions only.
+Stimuli render human-first (~400px plain-word rows, the shipped
+default); `gen_stimuli.py` strips `FLEET_MICRO`/`FLEET_GIF_MICRO`
+from the renderer environment so ambient env cannot silently
+swap in the opt-in cryptic grid.
 
 | piece | what it does |
 |---|---|

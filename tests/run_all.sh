@@ -7,6 +7,7 @@ python3 tests/test_micro.py
 python3 tests/test_codec.py
 python3 tests/test_flowchart.py
 python3 tests/test_grid.py
+python3 tests/test_human_legibility.py
 python3 tests/test_theme.py
 python3 tests/test_panel.py
 python3 tests/test_gate.py

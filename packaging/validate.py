@@ -196,7 +196,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default=ROOT)
     ap.add_argument("--version", default=None,
-                    help="expected release tag, e.g. v0.4.0")
+                    help="expected release tag, e.g. v0.5.0")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     validate_crates(a.root)

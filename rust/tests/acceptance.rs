@@ -15,9 +15,12 @@ use fleet_gif_core::gif::{
 };
 use fleet_gif_core::hook::{parse_keys, Action, HookState, Key, TerminalGuard, RESTORE_SEQ};
 use fleet_gif_core::ingest::parse_jsonl;
-use fleet_gif_core::layout::{layout_for, Mode};
+use fleet_gif_core::layout::{layout_for, layout_for_styled, Mode};
 use fleet_gif_core::model::{Fleet, Lane, Status};
-use fleet_gif_core::renderer::{display_lanes, render, render_gif, RenderOpts, MAX_DISPLAY_LANES};
+use fleet_gif_core::renderer::{
+    display_lanes, display_lanes_with_micro, header_min_width, render, render_gif,
+    render_with_micro, RenderOpts, MAX_DISPLAY_LANES,
+};
 use fleet_gif_core::triage::{self, Tier};
 use fleet_gif_core::watch::{self, Mode as WatchMode, WatchAction, WatchState};
 
@@ -230,8 +233,8 @@ fn large_fleets_stay_compact() {
     for n in [24usize, 64] {
         let gif = render_gif(&fleet_of(n), NOW, &RenderOpts::default(), 10);
         assert!(
-            gif.len() <= 20 * 1024,
-            "n={} 10-phase GIF {}B exceeds 20KB",
+            gif.len() <= 24 * 1024,
+            "n={} 10-phase GIF {}B exceeds 24KB (human named tiles)",
             n,
             gif.len()
         );
@@ -283,9 +286,17 @@ fn adaptive_layout_counts() {
                 assert!(!overlap, "n={} cells {} and {} overlap", n, i, j);
             }
         }
-        // Rendering at this size works and matches layout dims.
-        let canvas = render(&fleet_of(n), NOW, &RenderOpts::default());
-        assert!(canvas.width >= layout.width);
+        // Rendering works; canvas matches the display-list layout
+        // (done lanes collapse, so display count <= fleet count).
+        let fleet = fleet_of(n);
+        let canvas = render(&fleet, NOW, &RenderOpts::default());
+        let display = display_lanes(&fleet, NOW, false);
+        let expected = layout_for(
+            display.lanes.len(),
+            header_min_width(&fleet, NOW),
+            display.folded > 0,
+        );
+        assert_eq!((canvas.width, canvas.height), (expected.width, expected.height), "n={}", n);
         assert_eq!(canvas.pixels.len(), canvas.width * canvas.height);
     }
     // Empty fleet: cards placeholder, canvas still sized.
@@ -297,15 +308,15 @@ fn adaptive_layout_counts() {
 
 #[test]
 fn layout_widens_for_exact_counts() {
-    // 1234 done lanes: header must read D1234 in full, canvas widens.
+    // 1234 done lanes: header must read DONE 1234 in full, canvas widens.
     let mut lanes: Vec<Lane> = (0..1234)
         .map(|i| Lane::new("a", &format!("l{}", i), Status::Done, "", NOW))
         .collect();
     lanes.push(Lane::new("a", "help", Status::NeedsHuman, "", NOW));
     let fleet = Fleet::new(lanes);
     let label = triage::header_label(&fleet, NOW);
-    assert!(label.contains("D1234"), "exact count in label: {}", label);
-    assert!(label.contains("!1"), "label: {}", label);
+    assert!(label.contains("DONE 1234"), "exact count in label: {}", label);
+    assert!(label.contains("NEEDS YOU 1"), "label: {}", label);
     let canvas = render(&fleet, NOW, &RenderOpts::default());
     let need = fleet_gif_core::renderer::header_min_width(&fleet, NOW);
     assert!(
@@ -337,7 +348,17 @@ fn triage_tiers_and_order() {
     );
 
     let fleet = demo_fleet();
-    assert_eq!(triage::header_label(&fleet, NOW), "!1 F1 B1 W3 D2");
+    assert_eq!(
+        triage::header_label(&fleet, NOW),
+        "NEEDS YOU 1 FAILED 1 BLOCKED 1 WORKING 3 DONE 2"
+    );
+    // Micro codes survive only as the explicit opt-in dialect.
+    assert_eq!(triage::micro_header_label(&fleet, NOW), "!1 F1 B1 W3 D2");
+    assert_eq!(triage::verdict(&fleet, NOW), "1 NEEDS YOU");
+    assert_eq!(
+        triage::exceptions_summary(&fleet, NOW),
+        "NEEDS YOU: publish  FAILED: predict  BLOCKED: fanout"
+    );
     assert_eq!(triage::tier(&fleet, NOW), Tier::Alert);
     let order: Vec<&str> = triage::sorted_lanes(&fleet, NOW)
         .iter()
@@ -355,6 +376,76 @@ fn triage_tiers_and_order() {
     );
     assert_eq!(triage::stamp_hhmmz(0), "0000Z");
     assert_eq!(triage::stamp_hhmmz(3661), "0101Z");
+}
+
+#[test]
+fn human_first_default_micro_opt_in() {
+    // Plain words everywhere a human looks; codes only on opt-in.
+    let fleet = demo_fleet();
+    for word in ["NEEDS YOU", "FAILED", "BLOCKED", "WORKING", "DONE"] {
+        assert!(
+            triage::header_label(&fleet, NOW).contains(word),
+            "header speaks {}",
+            word
+        );
+    }
+    assert_eq!(triage::stamp_hhmm_utc(3661), "01:01 UTC");
+    assert_eq!(
+        fleet_gif_core::renderer::fmt_age_human(300),
+        "5 MIN AGO"
+    );
+
+    // Legend partitions the fleet and names every status word,
+    // stale included even at zero (it is the color key).
+    let legend = triage::legend_entries(&fleet, NOW);
+    let words: Vec<&str> = legend.iter().map(|(w, _)| *w).collect();
+    assert_eq!(
+        words,
+        ["NEEDS YOU", "FAILED", "BLOCKED", "WORKING", "DONE", "STALE"]
+    );
+    assert_eq!(legend.iter().map(|(_, c)| c).sum::<usize>(), fleet.len());
+
+    // Stale working counts once, as STALE — never also WORKING.
+    let stale = Fleet::new(vec![
+        Lane::new("a", "slow", Status::Working, "", NOW - 1800),
+        Lane::new("a", "fast", Status::Working, "", NOW - 10),
+    ]);
+    assert_eq!(
+        triage::header_label(&stale, NOW),
+        "NEEDS YOU 0 BLOCKED 0 WORKING 1 DONE 0 STALE 1"
+    );
+    assert_eq!(triage::verdict(&stale, NOW), "1 STALE");
+    assert_eq!(triage::exceptions_summary(&stale, NOW), "STALE: slow");
+    assert_eq!(triage::status_word(&stale.lanes[0], NOW), "STALE");
+
+    // Done collapsed by default, named in the summary note; micro
+    // keeps done lanes individual.
+    let human = display_lanes(&fleet, NOW, false);
+    assert_eq!(human.done_collapsed, 2);
+    assert!(human.lanes.iter().any(|l| l.lane == "2 DONE"
+        && l.note.contains("agreement")
+        && l.note.contains("ingest")));
+    let micro = display_lanes_with_micro(&fleet, NOW, false, true);
+    assert_eq!(micro.done_collapsed, 0);
+    assert_eq!(micro.lanes.len(), fleet.len());
+
+    // Big type geometry: human cells/header dwarf the micro ones,
+    // and even heatmap tiles fit a lane name at scale 2.
+    let human_layout = layout_for_styled(64, 0, false, false);
+    let micro_layout = layout_for_styled(64, 0, false, true);
+    assert!(human_layout.cell_w >= 100, "heatmap tile fits a name");
+    assert!(human_layout.cell_w > micro_layout.cell_w * 3);
+    assert!(human_layout.header_h > micro_layout.header_h * 4);
+
+    // Same fleet, both dialects render; human canvas is the big one.
+    let human_canvas = render_with_micro(&fleet, NOW, &RenderOpts::default(), false);
+    let micro_canvas = render_with_micro(&fleet, NOW, &RenderOpts::default(), true);
+    assert!(human_canvas.width > micro_canvas.width);
+    assert!(human_canvas.height > micro_canvas.height);
+    assert_eq!(
+        triage::header_label_for(&fleet, NOW, true),
+        triage::micro_header_label(&fleet, NOW)
+    );
 }
 
 #[test]
@@ -564,7 +655,7 @@ fn ingest_latest_wins_and_errors_counted() {
     let y = fleet.lanes.iter().find(|l| l.lane == "y").unwrap();
     assert_eq!(y.note, "esc \"q\" é");
     // Errors surface in the header, never silently.
-    assert!(triage::header_label(&fleet, NOW).contains("E2"));
+    assert!(triage::header_label(&fleet, NOW).contains("ERRORS 2"));
 }
 
 #[test]
@@ -617,7 +708,10 @@ fn render_modes_and_selection() {
     // Empty fleet renders placeholder, header still exact.
     let empty = render(&Fleet::default(), NOW, &RenderOpts::default());
     assert!(empty.width > 0 && empty.height > 16);
-    assert_eq!(triage::header_label(&Fleet::default(), NOW), "!0 B0 W0 D0");
+    assert_eq!(
+        triage::header_label(&Fleet::default(), NOW),
+        "NEEDS YOU 0 BLOCKED 0 WORKING 0 DONE 0"
+    );
 }
 
 #[test]
@@ -723,18 +817,18 @@ fn ingest_ts_validation() {
 
 #[test]
 fn ingest_empty_future_garbage_red() {
-    // Empty input: red E1, never a green all-clear.
+    // Empty input: red ERRORS 1, never a green all-clear.
     for text in ["", "\n\n  \n"] {
         let fleet = parse_jsonl(text);
         assert_eq!(fleet.ingest_errors, 1);
         assert_eq!(triage::tier(&fleet, NOW), Tier::Alert);
-        assert!(triage::header_label(&fleet, NOW).contains("E1"));
+        assert!(triage::header_label(&fleet, NOW).contains("ERRORS 1"));
     }
     // Garbage-only input: red, errors exact.
     let fleet = parse_jsonl("not json\n{\"agent\":}\n");
     assert_eq!(fleet.ingest_errors, 2);
     assert_eq!(triage::tier(&fleet, NOW), Tier::Alert);
-    assert!(triage::header_label(&fleet, NOW).contains("E2"));
+    assert!(triage::header_label(&fleet, NOW).contains("ERRORS 2"));
     // Garbage among valid lanes is still red (data is lying), not warn.
     let fleet = parse_jsonl(
         "{\"agent\":\"a\",\"lane\":\"x\",\"status\":\"done\",\"ts\":1797523420}\ngarbage\n",
@@ -742,11 +836,13 @@ fn ingest_empty_future_garbage_red() {
     assert_eq!(fleet.len(), 1);
     assert_eq!(triage::tier(&fleet, NOW), Tier::Alert);
 
-    // Future-dated beyond clock skew: red, counted in En, ranked with
-    // failures, glyph ?, age FUT — never fresh-forever working.
+    // Future-dated beyond clock skew: red, counted FAILED for humans
+    // (E1 in micro), ranked with failures, glyph ?, age FUT in micro
+    // / BAD TIME for humans — never fresh-forever working.
     let future = Fleet::new(vec![Lane::new("a", "x", Status::Working, "", NOW + 86_400)]);
     assert_eq!(triage::tier(&future, NOW), Tier::Alert);
-    assert!(triage::header_label(&future, NOW).contains("E1"));
+    assert!(triage::header_label(&future, NOW).contains("FAILED 1"));
+    assert!(triage::micro_header_label(&future, NOW).contains("E1"));
     assert_eq!(triage::rank(&future.lanes[0], NOW), 1);
     assert_eq!(future.lanes[0].glyph(NOW), '?');
     assert_eq!(
@@ -756,23 +852,34 @@ fn ingest_empty_future_garbage_red() {
     // Within skew allowance it is ordinary fresh work.
     let skewed = Fleet::new(vec![Lane::new("a", "x", Status::Working, "", NOW + 60)]);
     assert_eq!(triage::tier(&skewed, NOW), Tier::Ok);
-    assert!(!triage::header_label(&skewed, NOW).contains('E'));
+    assert!(!triage::header_label(&skewed, NOW).contains("ERRORS"));
+    assert!(!triage::header_label(&skewed, NOW).contains("FAILED"));
 }
 
 #[test]
 fn scale_fold_over_64_bounded_canvas() {
-    // At the cap: no folding. One past it: summaries appear, display
-    // stays at the cap, folded count is exact.
+    // Human default: done collapses first (64 lanes -> 54 individual
+    // + one "10 DONE" cell, nothing folded). Past the cap after
+    // collapse: summaries appear, display stays at the cap, and
+    // individuals + folded + done-collapsed accounts for the fleet.
     let at_cap = display_lanes(&fleet_of(64), NOW, false);
-    assert_eq!((at_cap.lanes.len(), at_cap.folded), (64, 0));
-    let over = display_lanes(&fleet_of(65), NOW, false);
+    assert_eq!(
+        (at_cap.lanes.len(), at_cap.folded, at_cap.done_collapsed),
+        (55, 0, 10)
+    );
+    let over = display_lanes(&fleet_of(128), NOW, false);
     assert_eq!(over.lanes.len(), MAX_DISPLAY_LANES);
     assert!(over.folded >= 1);
     assert_eq!(
-        over.lanes.len() - over.lanes.iter().filter(|l| l.agent == "folded").count() + over.folded,
-        65,
-        "individuals + folded = fleet"
+        over.lanes.len() - over.lanes.iter().filter(|l| l.agent == "folded").count()
+            + over.folded
+            + over.done_collapsed,
+        128,
+        "individuals + folded + done-collapsed = fleet"
     );
+    // Micro keeps every lane individual until the cap.
+    let micro_cap = display_lanes_with_micro(&fleet_of(64), NOW, false, true);
+    assert_eq!((micro_cap.lanes.len(), micro_cap.folded), (64, 0));
 
     for n in [128usize, 1_000, 100_000] {
         let fleet = fleet_of(n);
@@ -797,14 +904,20 @@ fn scale_fold_over_64_bounded_canvas() {
                     .unwrap()
             })
             .sum();
-        assert_eq!(labelled, display.folded, "n={} folded label sum", n);
-        // Header counts still describe the whole fleet exactly.
+        assert_eq!(
+            labelled,
+            display.folded + display.done_collapsed,
+            "n={} summary label sum",
+            n
+        );
+        // Header counts partition the whole fleet exactly: the plain
+        // numbers in the label add up to the fleet size.
         let label = triage::header_label(&fleet, NOW);
         let counted: usize = label
             .split(' ')
-            .map(|p| p[1..].parse::<usize>().unwrap_or(0))
+            .map(|p| p.parse::<usize>().unwrap_or(0))
             .sum();
-        assert!(counted >= n, "n={} header {} counts fleet", n, label);
+        assert_eq!(counted, n, "n={} header {} counts fleet", n, label);
 
         // Canvas bounded and far below the GIF u16 limit; GIF encodes
         // and roundtrips (no panic, no truncation) at any scale.
@@ -1113,7 +1226,7 @@ fn cli_render_checkin_watch_once() {
     ]);
     assert!(ok, "checkin: {} {}", stdout, stderr);
     assert!(stdout.contains("seq=1"), "stdout: {}", stdout);
-    assert!(stdout.contains("!1"), "triage in receipt: {}", stdout);
+    assert!(stdout.contains("NEEDS YOU 1"), "triage in receipt: {}", stdout);
     assert!(dir.join("fleet.gif").exists(), "sibling GIF rendered");
     let (ok, _, stdout, _) = run_bin(&[
         "checkin",
@@ -1138,7 +1251,7 @@ fn cli_render_checkin_watch_once() {
     let gif = dir.join("out.gif");
     let gif_s = gif.to_string_lossy().into_owned();
     let (ok, _, stdout, _) = run_bin(&["render", &file_s, &gif_s, "1797523480"]);
-    assert!(ok && stdout.contains("!1"), "render: {}", stdout);
+    assert!(ok && stdout.contains("NEEDS YOU 1"), "render: {}", stdout);
     let (ok, _, stdout, _) = run_bin(&[&file_s, &gif_s, "1797523480"]);
     assert!(ok && stdout.contains("tier=alert"), "legacy: {}", stdout);
     // watch --once: plain triage frame, ACT line, no ANSI.
@@ -1154,17 +1267,17 @@ fn cli_render_checkin_watch_once() {
         "20",
     ]);
     assert!(ok, "watch once");
-    assert!(stdout.contains("ALERT !1"), "header: {}", stdout);
+    assert!(stdout.contains("ALERT NEEDS YOU 1"), "header: {}", stdout);
     assert!(
         stdout.contains("ACT demo/publish needs_human"),
         "act line: {}",
         stdout
     );
     assert!(!stdout.contains('\x1b'), "once frame is plain text");
-    // watch --once on a missing file: red E1 frame, exit 0.
+    // watch --once on a missing file: red ERRORS 1 frame, exit 0.
     let missing = dir.join("missing.jsonl").to_string_lossy().into_owned();
     let (ok, _, stdout, _) = run_bin(&["watch", &missing, "--once", "--now", "1797523480"]);
-    assert!(ok && stdout.contains("E1"), "missing: {}", stdout);
+    assert!(ok && stdout.contains("ERRORS 1"), "missing: {}", stdout);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1374,7 +1487,7 @@ fn watch_frame_sanitizes_and_triage_header() {
     let lines = state.render_frame(&fleet, NOW, 100, 20, false, "checkins.jsonl");
     let frame = lines.join("\n");
     assert!(!frame.contains('\x1b'), "no escape injection: {:?}", frame);
-    assert!(frame.contains("ALERT !1"), "header: {}", frame);
+    assert!(frame.contains("ALERT NEEDS YOU 1"), "header: {}", frame);
     assert!(
         frame.contains("ACT demo/publish needs_human"),
         "act: {}",
@@ -1518,7 +1631,7 @@ fn watch_sanitize_c1_bidi_cf_and_cell_width() {
         );
         assert!(!line.contains('\u{202e}') && !line.contains('\u{9b}'));
     }
-    assert!(lines[0].contains("ALERT !1"), "header: {}", lines[0]);
+    assert!(lines[0].contains("ALERT NEEDS YOU 1"), "header: {}", lines[0]);
 }
 
 #[test]
@@ -1558,7 +1671,7 @@ fn render_fresh_never_renames_stale_over_newer() {
     assert_eq!(outcome.fleet.lanes.len(), 1);
     assert_eq!(outcome.fleet.lanes[0].status, Status::NeedsHuman);
     assert!(
-        triage::header_label(&outcome.fleet, NOW).contains("!1"),
+        triage::header_label(&outcome.fleet, NOW).contains("NEEDS YOU 1"),
         "fresh triage: {}",
         triage::header_label(&outcome.fleet, NOW)
     );
@@ -1572,7 +1685,7 @@ fn render_fresh_never_renames_stale_over_newer() {
     assert_eq!(outcome.attempts, 1);
 
     // require_input: missing input errors (check-in debt path),
-    // while watch mode renders the red E1 empty fleet.
+    // while watch mode renders the red ERRORS 1 empty fleet.
     let missing = dir.join("nope.jsonl");
     assert!(checkin::render_fresh(&missing, &out, NOW, 4, true).is_err());
     let outcome = checkin::render_fresh(&missing, &out, NOW, 4, false).unwrap();

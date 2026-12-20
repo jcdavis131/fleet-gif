@@ -4,7 +4,7 @@ How fleet-gif reaches users, what is ready, and what still needs the
 owner's accounts/word. Nothing in this directory has been published.
 User-facing instructions: [docs/INSTALL.md](../docs/INSTALL.md).
 Dry-run validation (offline, publishes nothing):
-`python3 packaging/validate.py --version v0.4.0` — exit 2 =
+`python3 packaging/validate.py --version v0.5.0` — exit 2 =
 BLOCKED-OWNER with 0 defects is the ready-to-tap signal.
 Exact owner commands: [OWNER-ONE-TAP.md](OWNER-ONE-TAP.md).
 
@@ -14,7 +14,7 @@ Exact owner commands: [OWNER-ONE-TAP.md](OWNER-ONE-TAP.md).
 | `cargo install --git … fleet-gif-core` / `--path rust` | **works today** | `rust/` |
 | crates.io `fleet-gif-core` | prepared, **not published** | [CRATES-IO.md](CRATES-IO.md) |
 | Homebrew (own tap) | template, **not published** | [homebrew/fleet-gif.rb](homebrew/fleet-gif.rb) |
-| Windows native | grid + Rust core (check-in append/spool/drain) + Python modules CI-tested; shell layer POSIX | [docs/INSTALL.md](../docs/INSTALL.md) |
+| Windows native | renderer + Rust core (check-in append/spool/drain) + Python modules CI-tested; shell layer POSIX | [docs/INSTALL.md](../docs/INSTALL.md) |
 
 ## crates.io
 
@@ -22,7 +22,7 @@ Metadata is in `rust/Cargo.toml`; the checklist, the known
 tarball-test fixture gap, and the exact owner steps are in
 [CRATES-IO.md](CRATES-IO.md). Short version: fix/accept the fixture
 gap, decide the crate version (currently `0.1.0`, independent of the
-product's v0.3), `cargo login`, `cargo publish --dry-run`,
+product's v0.5.0), `cargo login`, `cargo publish --dry-run`,
 `cargo publish`, then flip the "not yet published" labels in
 `docs/INSTALL.md` and `docs-site/index.html`.
 
@@ -38,10 +38,10 @@ Owner steps:
 
 ```sh
 # 1. Tag the release the formula points at, push the tag.
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.5.0 && git push origin v0.5.0
 
 # 2. Fill in the tarball sha256 in packaging/homebrew/fleet-gif.rb:
-curl -sL https://github.com/jcdavis131/fleet-gif/archive/refs/tags/v0.3.0.tar.gz \
+curl -sL https://github.com/jcdavis131/fleet-gif/archive/refs/tags/v0.5.0.tar.gz \
   | shasum -a 256
 
 # 3. Create the tap repo (one-time): github.com/jcdavis131/homebrew-tap

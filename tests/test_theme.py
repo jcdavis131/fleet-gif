@@ -34,7 +34,8 @@ for name in theme.PRESETS:
     for k, v in want.items():
         assert got[k] == v, (name, k, got[k], v)
 
-# Grid render custom layout + palette; append same theme ok, theme switch = full render
+# Human render: palette + header show/hide apply, grid layout keys are
+# micro-mode only. Append same theme ok, theme switch = full render.
 with tempfile.TemporaryDirectory(dir=HERE) as d:
     gif, cfg = os.path.join(d, "f.gif"), os.path.join(d, "theme.json")
     json.dump({"preset": "colorblind", "layout": {"grid_cols": 2, "grid_cell_w": 48}}, open(cfg, "w"))
@@ -43,16 +44,22 @@ with tempfile.TemporaryDirectory(dir=HERE) as d:
     with open(ex, "w") as fh:
         for i, (lane, st) in enumerate([("ingest","done"),("curate","working"),("agreement","done")]):
             fh.write(json.dumps({"agent":"demo","lane":lane,"status":st,"note":"synthetic","ts":now-120+i*60})+"\n")
-    r = subprocess.run([bin_, "--theme", cfg, ex, gif], capture_output=True, text=True, check=True)
-    assert "102x" in r.stdout, r.stdout
+    env = {k: v for k, v in os.environ.items() if k != "FLEET_MICRO"}
+    r = subprocess.run([bin_, "--theme", cfg, ex, gif], capture_output=True, text=True, check=True, env=env)
+    assert "400x" in r.stdout, r.stdout  # human default ignores grid_cols/cell_w
     pal = open(gif, "rb").read()[13:16]
     assert tuple(pal) == theme.rgb(theme.load("colorblind")["colors"]["bg"])
     r = subprocess.run([bin_, "--theme", cfg, "append", ex, gif, "demo", "curate"],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, check=True, env=env)
     assert r.stdout.startswith("append"), r.stdout
     r = subprocess.run([bin_, "--theme", "light", "append", ex, gif, "demo", "curate"],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, check=True, env=env)
     assert "cells=" in r.stdout, r.stdout  # palette mismatch -> compaction
+    # micro opt-in honors the custom grid layout exactly (2 cols x 48px)
+    r = subprocess.run([bin_, "--theme", cfg, ex, gif], capture_output=True,
+                       text=True, check=True,
+                       env={**env, "FLEET_MICRO": "1"})
+    assert "102x" in r.stdout, r.stdout
 
 # Flowchart: preset changes pixels, update keeps theme via sidecar
 os.chdir(HERE)

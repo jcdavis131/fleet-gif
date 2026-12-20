@@ -109,7 +109,7 @@ def main():
     try:
         banner = read_until(master, b"ACT demo/publish needs_human")
         assert b"\x1b[?1049h" in banner, "alt screen entered"
-        assert b"ALERT" in banner and b"!1" in banner, f"triage header: {banner!r}"
+        assert b"ALERT" in banner and b"NEEDS YOU 1" in banner, f"triage header: {banner!r}"
         during = termios.tcgetattr(master)[3]
         assert not (during & termios.ICANON), "raw mode: ICANON off"
         assert not (during & termios.ECHO), "raw mode: ECHO off"
@@ -126,7 +126,7 @@ def main():
         with open(CHECKINS, "a") as fh:
             fh.write('{"agent":"demo","lane":"predict","status":"failed",'
                      '"note":"dead end","ts":%d,"seq":4}\n' % (NOW - 10))
-        refreshed = read_until(master, b"F1")
+        refreshed = read_until(master, b"FAILED 1")
         assert b"demo/predict" in refreshed, f"poll refresh: {refreshed!r}"
 
         # g back to top exception, a polls + confirm, y acks.

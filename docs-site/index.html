@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fleet-gif — your whole agent fleet in one tiny animated GIF</title>
+<title>fleet-gif — your whole agent fleet in one animated GIF, in plain words</title>
 <meta name="description" content="Triage-first fleet status as one glanceable GIF. No server, no daemon, no account, no network. Silence renders as a stall, never as progress.">
 <style>
   :root {
@@ -69,16 +69,17 @@
 <body>
 <main>
   <h1>fleet-gif</h1>
-  <p class="tagline">Your whole agent fleet in one tiny animated GIF.
+  <p class="tagline">Your whole agent fleet in one animated GIF, in plain words.
   No server, no daemon, no account, no network.</p>
   <p class="rule">Silence renders as a stall, never as progress.</p>
 
   <figure>
-    <img src="../assets/demo.gif" width="606" height="318"
-         alt="Synthetic fleet grid demo, 36 lanes: triage header 2 needs-human, 1 failed, 2 blocked, 6 working, 25 done; exception cells first, 25 done collapsed to one cell">
+    <img src="../assets/demo.gif" width="400" height="398"
+         alt="Synthetic fleet demo, 36 lanes, human-first: header reads 2 NEED YOU, 1 FAILED, 2 BLOCKED, 6 WORKING, 25 DONE; one named row per exception and working lane, 25 done collapsed to one DONE 25 LANES row">
     <figcaption>Synthetic example fleet (<code>assets/demo-checkins.jsonl</code>,
-    36 lanes, fixed timestamp, shown at 3×). First frame is the whole story: header counts,
-    urgency-sorted cells, exceptions first.
+    36 lanes, fixed timestamp, native size). First frame is the whole story:
+    plain-word header, urgency-sorted named rows, exceptions first.
+    The coded micro grid is opt-in only (<code>FLEET_MICRO=1</code>).
     <span class="status-alert">Red header = act now.</span></figcaption>
   </figure>
 
@@ -88,24 +89,23 @@
   one glanceable image:</p>
   <ul>
     <li><strong>Triage first.</strong> The header answers, in order: who
-    needs me (<code>!n</code>), what failed/blocked (<code>Fn Bn</code>),
-    what's moving (<code>Wn</code>), what's done (<code>Dn</code>), what's
-    stale (<code>Sn</code>). <span class="status-ok">Green = all clear</span>,
+    needs me (“2 NEED YOU”), what failed/blocked, what's moving,
+    what's done, what's stale — exact counts in words. <span class="status-ok">Green = all clear</span>,
     <span class="status-warn">yellow = blocked/stalled</span>,
     <span class="status-alert">red = a human is needed or a lane failed</span>.</li>
     <li><strong>Sorted by urgency, not activity.</strong> Completions
-    never bury problems. Status is shape + glyph + color, never color
+    never bury problems. Status is word + shape + color, never color
     alone.</li>
     <li><strong>Stall detection is free.</strong> A <code>working</code>
-    lane silent &gt;15 min turns yellow <code>S</code>, &gt;60 min
-    magenta. No heartbeat daemon — the age of the last check-in
+    lane silent &gt;15 min reads <code>STALE</code> (yellow); a fleet
+    silent &gt;60 min turns the header red. No heartbeat daemon — the age of the last check-in
     <em>is</em> the signal.</li>
     <li><strong>Append-only JSONL is the single source of truth.</strong>
     The GIF is a view, always regenerable. Latest line per agent+lane
     wins; correct mistakes by appending, never by editing history.</li>
-    <li><strong>Scale.</strong> Display hard-capped at 60 cells at any
-    fleet size (tested to 6,000 lanes), exception-first past the cap,
-    exact counts never abbreviated or clipped.</li>
+    <li><strong>Scale.</strong> At most 18 named rows + exact-count
+    summaries at any fleet size, exception-first past the cap,
+    counts never abbreviated or clipped.</li>
   </ul>
 
   <figure>

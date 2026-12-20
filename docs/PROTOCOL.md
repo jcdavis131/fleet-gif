@@ -4,6 +4,20 @@ Rule: done → plan next → execute, never stop/idle. Below the chief,
 near-zero tokens: invented micro-language, fewest bytes/tokens.
 Only decisions / blockers / failures escalate, in words.
 
+## The human surface (v0.5.0: plain words by default)
+
+Micro is for agents. The human never has to read it: the fleet GIF
+renders human-first by default — ~400 px, header in words
+("6 NEED YOU" / "6 BLOCKED  4 WORKING" / "57 DONE  1 STALE"),
+one named row per exception/working/stale lane (status word +
+shape + `agent/lane`), done collapsed to one row, legend footer.
+The coded grid (`!6 B6 W4 D57 S1` cells) is an explicit opt-in for
+agent-to-agent surfaces only: `FLEET_MICRO=1` (standalone
+renderer) / `FLEET_GIF_MICRO=1` (rust/ crate). Same check-ins,
+same triage, two dialects — words up, micro below. Alt text
+(flowchart/arch boards) likewise speaks plain words
+("NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5"), never codes.
+
 ## Hierarchy
 
 ```
@@ -123,6 +137,7 @@ python3 micro.py show '0d:oa=87%>oc'             # ✅ agreement done =87% ⏭�
 python3 micro.py rollup 1 working working done blocked
 ./checkin.sh --micro '0d:oa=87%>oc' my-agent     # decode -> JSONL + GIF
 MICRO=1 ./checkin.sh my-agent lane done "note"   # also prints micro code
+FLEET_MICRO=1 ./checkin.sh my-agent lane done "note"  # render micro grid (opt-in; default human words)
 python3 codec.py chk agreement done 87 spec      # oa done 87 oc
 python3 codec.py task agreement agreement 85 85 spec
 ./command.sh assign --from chief --agent worker-1 --lane ingest --note "read shard 3" --id job-42

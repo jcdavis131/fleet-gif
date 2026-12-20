@@ -228,7 +228,7 @@ def layout(spec):
 
 # --- mobile + accessibility -------------------------------------------------
 TRIAGE_ORDER = ("needs_human", "failed", "blocked", "working", "done")
-TRIAGE_LABELS = {"needs_human": "!NEEDS", "failed": "FAILED", "blocked": "BLOCKED",
+TRIAGE_LABELS = {"needs_human": "NEEDS YOU", "failed": "FAILED", "blocked": "BLOCKED",
                  "working": "WORKING", "done": "DONE"}
 MOBILE_MIN_W, MOBILE_MAX_W, MOBILE_DEFAULT_W = 280, 480, 400
 MOBILE_MARGIN, MOBILE_CELL_H, MOBILE_GAP = 12, 80, 8
@@ -432,8 +432,12 @@ def _alt_text_from(data):
             lines.append(f"- {c['component']} [{c['wire']}] {c['status']}"
                          + (f": {c['metric']}" if c["metric"] else "")
                          + (f"; {c['bar']}" if c["bar"] else ""))
-    lines.append("Legend: " + ", ".join(f"{g}={s}" for s, g in data["legend"].items())
-                 + ". Status is also written in words on every cell; color is never the only signal.")
+    _words = {"needs_human": "needs you", "failed": "failed",
+              "blocked": "blocked", "working": "working", "done": "done",
+              "stalled": "stale"}
+    lines.append("Legend: " + ", ".join(
+        f"{g} means {_words.get(s, s)}" for s, g in data["legend"].items())
+        + ". Status is also written in words on every cell; color is never the only signal.")
     return "\n".join(lines) + "\n"
 
 
@@ -631,7 +635,7 @@ def draw_header(d, spec, w, mobile=False):
         return counts
     d.rectangle([0, 0, w, HEADER_H - 4], fill=col)
     # triage order, words not just glyphs: who needs me, blocked, moving, done
-    _labs = (("needs_human","!NEEDS"),("failed","FAILED"),("blocked","BLOCKED"),
+    _labs = (("needs_human","NEEDS YOU"),("failed","FAILED"),("blocked","BLOCKED"),
              ("working","WORKING"),("done","DONE")) if w >= 720 else \
             (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
     roll = "  ".join(f"{lab}{counts.get(s,0)}" if len(lab)==1 else f"{lab} {counts.get(s,0)}"

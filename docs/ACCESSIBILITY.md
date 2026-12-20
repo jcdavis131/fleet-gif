@@ -34,7 +34,7 @@ arch_fleet.render(["board.gif"], mobile=True)
   never truncate to fit the status word; wider boards keep 3 lines
   with wire/status riding the metric line and the bar full-width.
 - The triage header wraps instead of abbreviating: title wraps to at most
-  three lines, then full-word counts (`!NEEDS 1  FAILED 1  BLOCKED 1` /
+  three lines, then full-word counts (`NEEDS YOU 1  FAILED 1  BLOCKED 1` /
   `WORKING 5  DONE 5`, packed to fit), then `as of HH:MMZ - ALERT|WARN|OK`
   (plus `STALE/ERROR` when true). Header height grows with the lines, so
   title and counts can never overlap. All five counts always show,
@@ -99,7 +99,7 @@ Alt text is triage-first, in reading order:
 
 ```text
 EXAMPLE PIPELINE architecture flowchart (synthetic)
-Triage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T03:24:10Z.
+Triage: NEEDS YOU 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T03:24:10Z.
 Needs attention first:
 - Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)
 - Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)
@@ -108,7 +108,7 @@ Stages in reading order:
 SOURCE:
 - Ingest [ing] done: 2100 labels; gate: dedup
 ...
-Legend: N=needs_human, F=failed, B=blocked, W=working, D=done. ...
+Legend: N means needs you, F means failed, B means blocked, W means working, D means done. ...
 ```
 
 The JSON form carries the same content structured: `title`, `health`

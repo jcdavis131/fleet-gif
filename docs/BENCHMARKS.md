@@ -4,8 +4,10 @@ Criteria: useful, super lightweight, command + track a fleet
 instantly, minimal overhead / tokens / drain. If overhead exceeds
 the kill lines below, the tool is motion, not progress — park it.
 
-Overhead: byte counts in §1 were re-measured 2026-12-19 against the
-v0.2 working tree (synthetic fleets, scratch copy, method per row).
+Overhead: §1 human-first rows measured 2026-12-20 (v0.5.0);
+micro-grid rows re-measured 2026-12-19 against the v0.2 working
+tree (synthetic fleets, scratch copy, method per row). Mode is
+labelled per row — never quote micro bytes as the human default.
 Wall times are the dated 2026-12-17 measurements and are labelled as
 such: the 2026-12-19 host was under heavy parallel load (load avg
 ~12), so fresh wall times would measure the host, not the tool —
@@ -23,22 +25,23 @@ pinned method, corpus + bench hashes).
 | operation | measured | method |
 |---|---|---|
 | `checkin.sh` end-to-end | 6.6 ms median, 8.6 ms p90 **(2026-12-17, pre-python-append; floor only)** | 30 check-ins, 8-lane synthetic fleet |
-| GIF growth per same-triage check-in | **+357 B median (353–362 B, 2026-12-19)** | 30 same-band appends, 12-lane synthetic fleet; triage-changing check-ins compact instead (growth ~0, full rewrite — README measured table) |
+| GIF growth per same-triage check-in, **human default** | **+1,548 B (12 lanes), +1,625 B (36), +1,537 B (73) (2026-12-20)** | header band 400×72 + one row 400×20 partials; bounded by geometry, not fleet size |
+| human full render (compaction) | **30,538 B (12 lanes), 36,403 B (36), 39,779 B (73) (2026-12-20)** | 400px plain-word rows, 4 frames |
+| GIF growth per same-triage check-in, **micro opt-in** | **+357 B median (353–362 B, 2026-12-19)** | 30 same-band appends, 12-lane synthetic fleet; triage-changing check-ins compact instead (growth ~0, full rewrite — README measured table) |
 | JSONL growth per check-in | ~104 B synthetic notes (2026-12-19 seed); 133.2 B real corpus mean | file size / lines |
-| grid full render (compaction) | **5,457 B** (2026-12-19); ~23 ms median (2026-12-17) | 12 lanes, 170×94, 4 frames |
-| grid same-triage append at scale | +498 B (150 lanes), +452 B (1,000), +421 B (6,000) (`tests/test_scale_3sec.py` mixes); seeded stress mixes (2026-12-20) +480 B (100), **+533 B (1,000)**, +399 B (6,000), probes to +554 B — honest range **+357–554 B** across 12–6,000 lanes/mixes (append peaks at intermediate header-label lengths; docs/STRESS.md D2); bounded <900 B (test-asserted; kill line §4 is tighter, >650 B, not breached) | synthetic fleets |
+| micro grid full render (compaction) | **5,457 B** (2026-12-19); ~23 ms median (2026-12-17) | 12 lanes, 170×94, 4 frames |
+| micro grid same-triage append at scale | +498 B (150 lanes), +452 B (1,000), +421 B (6,000) (`tests/test_scale_3sec.py` mixes); seeded stress mixes (2026-12-20) +480 B (100), **+533 B (1,000)**, +399 B (6,000), probes to +554 B — honest range **+357–554 B** across 12–6,000 lanes/mixes (append peaks at intermediate header-label lengths; docs/STRESS.md D2); bounded <900 B (test-asserted; kill line §4 is tighter, >650 B, not breached) | synthetic fleets |
 | flowchart base render | 76,156 B, ~463 ms median (2026-12-17) | 40 cells, 840×686, 5 runs |
 | flowchart stacked update | 2,095–2,249 B (2.8–3.0% of base), 32–93 ms (2026-12-17, 40-cell board) | 3 updates, same board |
 | flowchart example (shipped spec) | **base 28,131 B; updates +2,398/+2,475/+2,608 B = 8.5–9.3% of base (2026-12-19 re-measure; prior render 8.4% median update) — breaches the old flat 5% kill line, see §4 reset** | 13 cells, 840×314, synthetic; exact bytes vary with header stamp |
-| flowchart mobile hero (`assets/flowchart.gif`) | **45,795 B, 400×1430, 1 frame (2026-12-20 hero theme, v0.4 mobile legibility; exact bytes vary with the header stamp)** | `--theme examples/themes/hero.json --mobile --width 400 --alt`, shipped spec, alt sidecars |
-| binary | 4,715,816 B unstripped; **519,896 B stripped = 520 KB (measured 2026-12-19)** | `rustc -O main.rs` + `strip`, zero crates |
+| flowchart mobile hero (`assets/flowchart.gif`) | **45,928 B, 400×1430, 1 frame (2026-12-20 hero theme, v0.4 mobile legibility; exact bytes vary with the header stamp)** | `--theme examples/themes/hero.json --mobile --width 400 --alt`, shipped spec, alt sidecars |
+| binary | **581,512 B stripped = 582 KB (measured 2026-12-20)** | `rustc -O main.rs` + `strip`, zero crates |
 | idle drain | **0** | no daemon, server, network, or polling |
 
-Append vs rewrite: a same-triage grid check-in adds ~357 B instead
-of rewriting 5,457 B (~15× fewer bytes; the triage-count header
-costs ~150 B over the original tick strip — that is the price of
-frame-0 triage); a triage-changing check-in compacts (full rewrite,
-growth ~0, frame 0 current). Flowchart update adds ~2.1–2.6 KB
+Append vs rewrite: a same-triage human check-in adds ~1.5 KB
+instead of rewriting 30.5–39.8 KB (~20× fewer bytes); micro adds
+~357 B instead of 5,457 B (~15×). A triage-changing check-in
+compacts (full rewrite, growth ~0, frame 0 current). Flowchart update adds ~2.1–2.6 KB
 instead of the base (~36× on the
 40-cell board, ~11× on the 13-cell example). Playback cost is the
 trade: each stacked check-in adds 0.6 s of loop (2 frames × 30 cs)
@@ -162,13 +165,18 @@ pointers + metrics; evidence stays in files, read on demand.
 
 Park the tool and say so if, in real use:
 
-- same-triage append growth exceeds **650 B** (aligned with README
+- **micro mode** same-triage append growth exceeds **650 B**, or
+  human mode appends stop being header+row partials / grow with
+  fleet size / canvas stops being ~400px with exact counts
+  (human measured +1,537–1,625 B, 2026-12-20 — the 650 B line was
+  a micro-grid line, breached by human rendering by design;
+  aligned with README
   kill criteria; reset 2026-12-19 — the old >450 B line was already
   breached at scale, +498 B same-triage at 150 lanes, and predated
   frame-0-current compaction, so it is retired, not quietly kept;
   the <900 B test assertion is looser than this line, so a
   651–899 B append trips the kill line even if tests pass);
-- compacted GIF exceeds **40 KB** at the default theme;
+- **micro mode** compacted GIF exceeds **40 KB** at the default theme (human compactions measured 30.5–42.7 KB);
 - check-in CPU exceeds **100 ms median** at ≤6,000 lanes on a
   quiet host;
 - flowchart update exceeds **5% of base bytes on a ≥40-cell board**
@@ -211,16 +219,16 @@ python3 flowchart.py render examples/flowchart.spec.json assets/flowchart.gif --
 ## Panel hardening (2026-12-17)
 Fail-visible: empty/missing/malformed/unknown/future/stale (>1h newest) =>
 red header + error cell, never green. Green requires >=1 valid recent row.
-Auto-compact: grid append >128 frames or >256KB, flowchart stack >64 or
+Auto-compact: renderer append >128 frames or >256KB, flowchart stack >64 or
 >1MB (env FLEET_COMPACT_FRAMES/BYTES) => full render. Triage-changing
 check-ins compact immediately (frame 0 current); only same-triage
-check-ins micro-append. Palette reserves all
+check-ins stack partials. Palette reserves all
 status colors incl. alert red. Header carries HHMM/as-of stamp. Writes are
 tmp+rename atomic; check-in flock mandatory (lock failure spools, never
 drops; spool append/drain serialize on `checkins.spool.lock`, D1 fix). Realistic wire ~5 tokens. v0.2 adds cooperative command verbs
 (assign/ack/redirect/kill — kill is a stop request, never a process
 kill; docs/COMMANDS.md), mobile/alt/reduced-motion boards, and the
-60-cell scale cap. Human 3-second test: NOT YET RUN
+60-cell micro scale cap (human: 18 named rows). Human 3-second test: NOT YET RUN
 (docs/THREE-SECOND-TEST.md).
 
 ## Lane C (v0.4, 2026-12-20): cron wiring + check-in cuts

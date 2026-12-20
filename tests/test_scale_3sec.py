@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Scale (100+ lanes) + 3-second-comprehension PROXY test.
+"""Scale (100+ lanes) + 3-second-comprehension PROXY test -- MICRO mode.
+
+This file asserts the opt-in cryptic grid (FLEET_MICRO=1): 60-cell cap,
+coded-header OCR, narrow-theme widening, <650B appends. The human-first
+default (400px plain-word rows, 18 named + summaries) is asserted in
+tests/test_human_legibility.py; do not read micro bounds as human ones.
 
 SYNTHETIC fleets only. The proxy checks machine-measurable preconditions
 for a 3-second glance -- display cap, exception visibility, first-frame
@@ -11,6 +16,7 @@ import json, os, re, shutil, subprocess, tempfile, time
 from collections import Counter
 from PIL import Image
 os.environ["FLEET_VERBOSE"]="1"
+os.environ["FLEET_MICRO"]="1"  # micro grid scale/quota/OCR (see docstring)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOW = 1797523038
@@ -424,7 +430,7 @@ try:
                    "participant_id,scenario,condition"):
         assert needle in doc, needle
 
-    print("test_scale_3sec PASS (proxy only; human 3s claim UNPROVEN)")
+    print("test_scale_3sec PASS micro-mode (proxy only; human 3s claim UNPROVEN)")
     for m in metrics:
         print(" ", m)
 finally:

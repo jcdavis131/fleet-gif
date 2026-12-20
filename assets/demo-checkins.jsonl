@@ -1,7 +1,7 @@
-{"agent":"synthetic","lane":"license-decision","status":"needs_human","note":"synthetic example license decision needed","ts":1797523380}
+{"agent":"synthetic","lane":"license","status":"needs_human","note":"synthetic example license decision needed","ts":1797523380}
 {"agent":"synthetic","lane":"sign-in","status":"needs_human","note":"synthetic example sign-in needed","ts":1797523320}
-{"agent":"synthetic","lane":"predict-greedy","status":"failed","note":"synthetic example greedy dead end","ts":1797523260}
-{"agent":"synthetic","lane":"fanout-paths","status":"blocked","note":"synthetic example paths truncated","ts":1797523200}
+{"agent":"synthetic","lane":"predict","status":"failed","note":"synthetic example greedy dead end","ts":1797523260}
+{"agent":"synthetic","lane":"fanout","status":"blocked","note":"synthetic example paths truncated","ts":1797523200}
 {"agent":"synthetic","lane":"gpu-queue","status":"blocked","note":"synthetic example waiting on gpu","ts":1797523140}
 {"agent":"synthetic","lane":"curate","status":"working","note":"synthetic example in progress","ts":1797523440}
 {"agent":"synthetic","lane":"student","status":"working","note":"synthetic example in progress","ts":1797523410}

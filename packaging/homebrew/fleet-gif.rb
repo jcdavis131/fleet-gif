@@ -1,6 +1,6 @@
 # Homebrew formula TEMPLATE for fleet-gif — not yet published to any tap.
 #
-# Status: prep only. The url/sha256 below are placeholders for the v0.4.0
+# Status: prep only. The url/sha256 below are placeholders for the v0.5.0
 # tag tarball; fill them in after tagging (see packaging/README.md for the
 # exact owner steps). This formula has NOT been run through
 # `brew audit` / `brew test` on a Mac yet — do that before announcing it.
@@ -8,7 +8,7 @@
 # Design note: fleet-gif keeps its state (checkins.jsonl, fleet.gif,
 # micro-lanes.json) next to its scripts, by design. A Homebrew Cellar is
 # the wrong home for mutable state, so this formula installs:
-#   bin/fleet-gif       grid renderer (main.rs, zero crates)
+#   bin/fleet-gif       renderer (main.rs, zero crates; human-first, micro opt-in)
 #   bin/fleet-gif-core  pure-Rust core (rust/, zero dependencies)
 #   bin/fleet-gif-init  seeder: copies the runtime into a directory YOU
 #                       own and runs ./install.sh there (flock shim on
@@ -18,11 +18,11 @@
 # `brew upgrade` never touches your check-in history.
 
 class FleetGif < Formula
-  desc "Whole agent fleet in one tiny animated GIF; silence renders as a stall"
+  desc "Whole agent fleet in one GIF, in plain words; silence is a stall"
   homepage "https://github.com/jcdavis131/fleet-gif"
-  # TODO(owner): point at the real v0.4.0 tag tarball and fill sha256 with
+  # TODO(owner): point at the real v0.5.0 tag tarball and fill sha256 with
   #   curl -sL <url> | shasum -a 256
-  url "https://github.com/jcdavis131/fleet-gif/archive/refs/tags/v0.4.0.tar.gz"
+  url "https://github.com/jcdavis131/fleet-gif/archive/refs/tags/v0.5.0.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "Apache-2.0"
   head "https://github.com/jcdavis131/fleet-gif.git", branch: "main"

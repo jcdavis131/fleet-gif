@@ -12,11 +12,14 @@
 //! - [`checkin`]  append one check-in row (validate, seq, spool, drain)
 //! - [`watch`]    live terminal triage view state + frame rendering
 //!
-//! Design rules inherited from the Python/`main.rs` fleet-gif:
-//! triage first (header answers who needs a human), silence renders as a
-//! stall, exact counts are never abbreviated or clipped, frame 0 is the
-//! whole story, and later frames are dirty-rectangle deltas with
-//! disposal=1 (keep).
+//! Design rules: human-first by default — plain words
+//! (`NEEDS YOU` / `BLOCKED` / `WORKING` / `DONE` / `STALE`), lane
+//! names at big type, a legend with exact counts, exceptions named,
+//! done collapsed; the cryptic micro rendering is opt-in only
+//! (`FLEET_GIF_MICRO=1`). Triage first (header answers who needs a
+//! human), silence renders as a stall, exact counts are never
+//! abbreviated or clipped, frame 0 is the whole story, and later
+//! frames are dirty-rectangle deltas with disposal=1 (keep).
 
 // div_ceil / is_multiple_of / checked_div spellings are newer than the
 // rustc >= 1.70 floor the repo's install.sh enforces; keep the manual

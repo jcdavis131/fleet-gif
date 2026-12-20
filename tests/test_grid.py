@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Hermetic grid GIF test: synthetic check-ins, scratch dir, no real state.
+"""Hermetic GIF test: synthetic check-ins, scratch dir, no real state.
+Default render is human-first (400px plain-word rows, done collapsed);
+the old cryptic grid is asserted only under FLEET_MICRO=1 at the end.
 Builds main.rs with rustc if FLEET_GIF_BIN unset. Requires Pillow."""
 import json, os, shutil, subprocess, tempfile
 os.environ["FLEET_VERBOSE"]="1"  # legend assertions
+os.environ.pop("FLEET_MICRO", None)  # default = human-first
+os.environ.pop("FLEET_GIF_MICRO", None)
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,16 +24,21 @@ try:
     open(jl, "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
     out = subprocess.run([binp, jl, gif, "1797523038"], check=True,
                          capture_output=True, text=True).stdout
-    assert "cells=12 display=12 170x94 frames=4" in out, out
+    # human default: 9 named rows + done collapsed to one = 10 rows, 400px
+    assert "cells=12 display=10 400x354 frames=4" in out, out
     assert "triage=!2 F2 B2 W3 D3 S0" in out, out  # header counts, triage order
     # urgency sort: needs first, done last, regardless of input order
     lines=[l for l in out.splitlines() if l.startswith("demo/")]
-    assert lines[0].split()[1]=="needs_human" and lines[-1].split()[1]=="done", lines
-    # first frame alone = whole story: red header + exception cell top-left
+    assert lines[0].split()[1]=="needs_human" and lines[-1].split()[1]=="working", lines
+    assert "fleet/done done" in out and "x3" in out, out  # done collapsed last
+    # first frame alone = whole story: red 72px header band + first
+    # (needs-human) row directly under it, full width
     with Image.open(gif) as _im:
         _im.seek(0); _rgb=_im.convert("RGB")
+        assert _im.size==(400,354), _im.size
     assert _rgb.getpixel((1,12))==(210,35,35)
-    assert _rgb.getpixel((22,28))==(210,35,35), _rgb.getpixel((22,28))  # needs cell fill
+    assert _rgb.getpixel((399,71))==(210,35,35)  # header band is 72 tall
+    assert _rgb.getpixel((388,82))==(210,35,35), _rgb.getpixel((388,82))  # needs row fill
     base = os.path.getsize(gif)
 
     def checkin(lane, status, ts):
@@ -40,9 +49,11 @@ try:
                            check=True, capture_output=True, text=True).stdout
         return int(o.split("bytes_added=")[1].split()[0])
 
-    # same-band update stays micro-append (order unchanged)
+    # same-triage update stays a partial append (order unchanged):
+    # header band (400x72) + one row (400x20) -- larger than a micro
+    # append by design, still bounded and far under a full re-render
     delta = checkin("lane-1", "working", 1797523100)
-    assert 0 < delta < 400, delta
+    assert 650 < delta < 2500, delta
     # same-triage micro-append: frame 0 triage (red, counts) still current
     with Image.open(gif) as _im:
         _im.seek(0)
@@ -53,7 +64,7 @@ try:
             im.seek(i)
             assert im.disposal_method == 1, (i, im.disposal_method)
             x0, y0, x1, y1 = im.tile[0][1]
-            assert x1 - x0 <= 170 and y1 - y0 <= 24, im.tile[0][1]
+            assert x1 - x0 <= 400 and y1 - y0 <= 72, im.tile[0][1]  # header/row
     # urgency move (needs_human -> done) re-sorts: compaction, never wrong-cell paint
     open(jl, "a").write(json.dumps(
         {"agent": "demo", "lane": "lane-4", "status": "done",
@@ -64,7 +75,7 @@ try:
     with Image.open(gif) as im:
         assert im.n_frames == 4, im.n_frames  # compacted
         im.seek(0); rgb = im.convert("RGB")
-    assert rgb.getpixel((22, 34)) == (210, 35, 35)  # remaining needs still top-left
+    assert rgb.getpixel((388, 82)) == (210, 35, 35)  # remaining needs still first row
     # stall: working silent >900s amber header, >3600s magenta S cell
     sjl, sgif = os.path.join(d, "s.jsonl"), os.path.join(d, "s.gif")
     open(sjl, "w").write(json.dumps(
@@ -158,7 +169,31 @@ try:
     assert "errors=0" in o and "red=false" in o, o
     assert head0(sgif)[1]==(34,160,70), head0(sgif)
 
-    print(f"test_grid PASS full {base}B; append delta {delta}B; triage sort/counts/first-frame; "
+    # --- micro opt-in: old cryptic grid exactly, only via env ---------
+    mjl, mgif = os.path.join(d, "m.jsonl"), os.path.join(d, "m.gif")
+    mrows = [{"agent": "demo", "lane": f"lane-{i+1}",
+              "status": ["working", "done", "blocked", "needs_human",
+                         "failed"][i % 5],
+              "note": "synthetic", "ts": 1797523000} for i in range(12)]
+    open(mjl, "w").write(
+        "\n".join(json.dumps(r) for r in mrows) + "\n")
+    menv = {**os.environ, "FLEET_MICRO": "1"}
+    o = subprocess.run([binp, mjl, mgif, "1797523038"], check=True,
+                       capture_output=True, text=True, env=menv).stdout
+    assert "cells=12 display=12 170x94 frames=4" in o, o  # no done collapse
+    with Image.open(mgif) as im:
+        assert im.size == (170, 94), im.size
+    open(mjl, "a").write(json.dumps(
+        {"agent": "demo", "lane": "lane-1", "status": "working",
+         "note": "synthetic update", "ts": 1797523100}) + "\n")
+    o = subprocess.run([binp, "append", mjl, mgif, "demo", "lane-1",
+                        "1797523100"], check=True, capture_output=True,
+                       text=True, env=menv).stdout
+    mdelta = int(o.split("bytes_added=")[1].split()[0])
+    assert 0 < mdelta < 400, mdelta  # micro append stays tiny
+
+    print(f"test_grid PASS human full {base}B append +{delta}B; "
+          f"micro opt-in 170x94 append +{mdelta}B; triage sort/counts/first-frame; "
           "disposal=1 partials; stall; needs_human; K1 frame0-current; K9 dup-key red")
 finally:
     shutil.rmtree(d, ignore_errors=True)

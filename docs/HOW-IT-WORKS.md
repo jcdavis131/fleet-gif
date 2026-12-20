@@ -17,12 +17,12 @@ fix visibility by adding overhead: another service to run, another
 format to feed, tokens spent narrating state.
 
 fleet-gif's bet: **state is one append-only text file; the view is
-one tiny animated image; updates are partial GIF frames.**
+one animated image in plain words; updates are partial GIF frames.**
 
 ```
 agent ──checkin.sh──▶ checkins.jsonl ──append mode──▶ fleet.gif ──▶ human glance
                          (SSOT)          (2 partial frames)   header red? act
-                                                              yellow S? ping
+                                                              yellow STALE? ping
                                                               green/blue? leave it
 architecture spec.json ──flowchart.py──▶ board.gif ──▶ human board
 wire msg "cur done 87" ──stack_update──▶  +2 partial frames (~2 KB)
@@ -30,10 +30,13 @@ wire msg "cur done 87" ──stack_update──▶  +2 partial frames (~2 KB)
 
 Four layers, independently adoptable (v0.2):
 
-1. **Grid GIF** (`main.rs` + `checkin.sh`): one cell per lane,
-   glanceable triage (header counts, urgency sort, shape language),
-   stall detection from check-in age, 60-cell display cap at any
-   fleet size (tested to 1,000 lanes).
+1. **Fleet GIF** (`main.rs` + `checkin.sh`): human-first by
+   default (v0.5.0) — ~400 px, plain-word header, one named row per
+   exception/working/stale lane (status word + shape + color, 18
+   named rows max), done collapsed to one row, legend footer. The
+   old cryptic micro grid (coded header, 60-cell cap) is opt-in
+   only: `FLEET_MICRO=1` here, `FLEET_GIF_MICRO=1` in the rust/
+   crate. Stall detection from check-in age either way.
 2. **Flowchart board** (`flowchart.py`, `arch_fleet.py`): readable
    architecture cells (component / metric / gate) with the same
    partial-frame stacking, plus a sessions row (main chat always-on,
@@ -88,49 +91,55 @@ Rules that keep the SSOT honest (also in `SKILL.md`):
 - End of swarm: every lane terminal (`done`/`failed`/`needs_human`).
   Leftover `working` = unfinished business, named in the verdict.
 
-### 2.2 Reading the grid
+### 2.2 Reading the fleet GIF (human-first default)
 
 - **Frame 0 is the whole story**: held longest, steady (no
   pulse/flash inversion), so a static thumbnail still triages.
   Animation only reinforces.
-- **Header bar**: counts first (`!n` needs-human, `Fn` failed, `Bn`
-  blocked, `Wn` working, `Dn` done, `Sn` stale) plus a `HHMMZ`
-  freshness stamp. Green all clear · yellow blocked/stalled · red
-  needs-human/failed. Empty/missing/malformed/unknown/future/stale
-  input renders a red header + error cell, never green.
-- **Cells sort by urgency**, not activity:
+- **Header band** (72 px): plain words, exact counts — headline
+  ("6 NEED YOU" / "ALL DONE" / "NO DATA"), then blocked/working,
+  then done/stale/errors plus a `HH:MMZ` freshness stamp. Green
+  all clear · yellow blocked/stalled · red needs-human/failed.
+  Empty/missing/malformed/unknown/future/stale input renders a red
+  header + error row, never green. (Micro mode's header is the
+  coded `!n Fn Bn Wn Dn Sn` strip; that dialect also remains the
+  machine triage signature and stdout line.)
+- **Named rows sort by urgency**, not activity:
   `needs_human → failed → blocked → stale working → working → done`.
-  A check-in that moves a lane between bands compacts (full
-  re-sort); same-band updates stay micro-append.
-- **Shape, not just color**: needs-human = double frame + `!`
-  (waiting on *you*), blocked = pause bars + hatch (waiting on
-  someone else), failed = X, stale = dotted frame + `S`. Glyphs are
-  distinct per status in every theme (`dark|light|colorblind|
-  high-contrast`, `docs/THEMES.md`).
-- **Cell color**: green working (pulses in compacted render), blue
-  done, orange blocked, red needs-human (flashes white), magenta
-  failed, yellow `S` working-silent >15 min, magenta `S` >60 min,
-  grey `S` unknown status (a data bug made visible).
-- **Letter** = status initial (W/D/B/N/F/S), **number** = cell
-  index, **white bar** = note length (bytes/4, capped), freshness
-  ticks = >15 / >60 min silent. Full notes:
-  `./fleet-gif checkins.jsonl fleet.gif` prints the legend
-  (`agent/lane status age=…s note`) on stdout.
-- **Scale**: display is hard-capped at 60 cells at any fleet size
-  (tested to 1,000 lanes). Past 24 lanes done collapses to one
-  summary; past the cap every band keeps individual cells
-  (oldest-first, urgency-weighted) plus one exact-count summary per
-  band — exceptions are grouped, never dropped.
+  Each row: shape + status word (`NEEDS YOU`/`FAILED`/`BLOCKED`/
+  `STALE`/`WORKING`) + `agent/lane` (truncated with `..` past the
+  row width). Done is always one "DONE n LANES" row. A check-in
+  that changes triage or row layout compacts (full re-render);
+  same-triage updates append header+row partials.
+- **Word + shape, not just color**: needs-human = double frame +
+  `!` (waiting on *you*), blocked = pause bars (waiting on someone
+  else), failed = X, stale = dotted frame + clock, working = play
+  triangle, done = check. Legend footer repeats chip + word.
+  Distinct in every theme (`dark|light|colorblind|high-contrast`,
+  `docs/THEMES.md`); themes apply palette + header show/hide in
+  human mode, grid layout/glyph keys are micro-only.
+- **Row color**: green working (pulses), blue done summary, orange
+  blocked, red needs-human (flashes), magenta failed, yellow stale
+  (working silent >15 min). Full notes:
+  `FLEET_VERBOSE=1 ./fleet-gif checkins.jsonl fleet.gif` prints the
+  legend (`agent/lane status age=…s note`) on stdout.
+- **Scale**: at most 18 named rows + one "+N MORE …" summary per
+  folded band + one done row (≤24 rows) at any fleet size,
+  exception-first quota (newest exception always named, then
+  oldest waiting) — exceptions are grouped, never dropped. Counts
+  exact, never abbreviated or clipped: canvas is 400 px and widens
+  only as far as a header line needs. (Micro mode: 60-cell cap,
+  same quota idea, tested to 6,000 lanes.)
 - **Playback is history**: stacked partial frames composite in
   order, so watching the loop replays the fleet evolving; the last
   frame is current state. Compaction (`./update.sh`, or auto-compact
   past 128 frames / 256 KB) collapses to a 4-frame loop with
   pulse/flash restored.
 
-Conductor triage: red → surface the exact ask now. Magenta `S` →
-inspect/reassign/close, append `failed` or a new owner. Yellow `S`
-→ ping owner once. Orange → unblock or escalate to `needs_human`.
-Green/blue → do nothing. The GIF is the meeting.
+Conductor triage: red → surface the exact ask now. `FAILED` →
+inspect/reassign/close, append `failed` or a new owner. `STALE`
+→ ping owner once. `BLOCKED` → unblock or escalate to
+`needs_human`. Green/blue → do nothing. The GIF is the meeting.
 
 ### 2.3 The flowchart board
 
@@ -163,7 +172,7 @@ python3 flowchart.py render spec.json board.gif --reduced-motion --alt
 ```
 
 The shipped hero `assets/flowchart.gif` is the mobile render of
-`examples/flowchart.spec.json` (400×1430, ~44.7 KB, synthetic): the
+`examples/flowchart.spec.json` (400×1430, 45,928 B, synthetic): the
 840-px desktop board scales to ~6 px text on a phone, so the hero
 ships at phone width with 13–18 px text instead (no mobile text
 under 13px; narrow ≤340px boards get taller 4-line cells). Alt text for it:
@@ -185,7 +194,7 @@ from `checkins.jsonl` latest-per-lane unless the map pins a
 full-renders two frames (pulse/flash) on each update rather than
 stacking — simpler, and the right trade when the board is regenerated
 from live state anyway. `ARCH=1 ./checkin.sh …` renders it instead
-of the grid.
+of the fleet GIF.
 
 ### 2.4 Agent-to-agent wire
 
@@ -218,17 +227,44 @@ history and the GIF can always be regenerated. There is deliberately
 (`while true; do ./update.sh; sleep 30; done`) but installing a
 persistent service is the operator's explicit decision, not a default.
 
-## 3. Fine mechanics — grid renderer (`main.rs`, ~670 lines, zero crates)
+## 3. Fine mechanics — renderer (`main.rs`, zero crates)
 
-Single-file Rust, std only. Two modes:
+Single-file Rust, std only. Two render dialects, one CLI:
 
 ```
 fleet-gif [checkins.jsonl] [out.gif] [now_epoch]                 full render
-fleet-gif append [checkins.jsonl] [fleet.gif] <agent> <lane> [now]  micro-stack
+fleet-gif append [checkins.jsonl] [fleet.gif] <agent> <lane> [now]  partial stack
+FLEET_MICRO=1 fleet-gif …                                        old cryptic grid
 ```
+
+Default is human-first (§3.0); `FLEET_MICRO=1` selects the micro
+grid exactly as before (§3.2–3.3, §3.5 micro path). The rust/
+crate mirrors this with `FLEET_GIF_MICRO=1`. A mode switch on an
+existing GIF compacts (layout signatures are mode-distinct), so
+frame 0 never mixes dialects.
 
 `now_epoch` is injectable so stall behavior is deterministically
 testable; default is system time.
+
+### 3.0 Human-first layout (default)
+
+Canvas 400 px wide (widens only so an exact-count header line
+never clips), header band 72 px (headline scale 3, count lines
+scale 2), rows 20 px on a 22 px pitch starting at y=80, legend
+footer 48 px. Rows: urgency bands in order, at most 18 named
+(exception-first weighted quota; newest exception always named,
+then oldest waiting; display order inside a band is identity, so
+a check-in does not move its own row), one "+N MORE <WORD>"
+summary per folded band, done always one "DONE n LANES" row.
+WORKING in the header is total working; STALE is its >15 min
+subset, named on line 3 and as its own row word. Frame 0 held
+120 cs, later frames 50 cs, only working pulse / needs-you flash
+differ. Append (§3.5) stacks header band + changed row when
+triage signature AND human layout signature are unchanged;
+anything else compacts. Measured (2026-12-20, synthetic):
+full render 30.5 KB (12 lanes) to 42.7 KB (73 lanes), same-triage
+append +1,537–1,625 B — bounded by header+row geometry, not
+fleet size. Proxy: `tests/test_human_legibility.py`.
 
 ### 3.1 Loading state: `load_cells` + `field`
 
@@ -272,7 +308,7 @@ yellow (verified in tests). `done`/`failed` never stall.
 Header: red if any needs-human/failed, else yellow if any blocked
 or working-stale >900 s, else green; one white tick per cell.
 
-### 3.3 Cell drawing: `cell_pixels`, `glyph`, `draw_glyph`
+### 3.3 Micro cell drawing: `cell_pixels`, `glyph`, `draw_glyph` (FLEET_MICRO=1)
 
 Default geometry (theme-configurable, `theme.py`): grid layout
 `cols=6, cell_w=40, cell_h=28, gap=3, header_h=12`, so 12 lanes
@@ -327,7 +363,7 @@ The encoder is hand-written GIF89a, no image crate:
   takes `2 + 0.6N` seconds to loop — the honest cost of playback
   history, bounded by periodic compaction.
 
-### 3.5 Append mode: `append_mode` (the micro-stack)
+### 3.5 Append mode: partial stack (human rows / micro cells)
 
 1. Load cells; find the changed lane's index. Unknown lane → return
    false → caller full-renders.
@@ -346,9 +382,18 @@ The encoder is hand-written GIF89a, no image crate:
    write the whole file back; print
    `append cell=N (agent/lane) at x,y frames=+2 bytes_added=B total=T`.
 
-Measured: **+357 B median (353–362 B) per same-band check-in**
-(2026-12-19, synthetic 12-lane fleet, 30 appends; triage-count
-header + cell after LZW); full render 5,457 B (170×94). Wall times
+Human path (`human_append_mode`): same contract, row geometry —
+layout signature + triage signature must both match the GIF's
+comment blocks and the palette must match the theme, else
+compact; stacks the recomputed 400×72 header band + the changed
+400×20 row (its summary/done row when folded), disposal=1,
+30 cs. Measured +1,537–1,625 B (2026-12-20, 12–73 lanes).
+
+Micro path measured: **+357 B median (353–362 B) per same-band
+check-in** (2026-12-19, synthetic 12-lane fleet, 30 appends;
+triage-count header + cell after LZW); full render 5,457 B
+(170×94). The 650 B append / 40 KB compaction kill lines bind
+micro mode only; human mode is bounded by header+row geometry. Wall times
 in `docs/BENCHMARKS.md` are dated 2026-12-17 (quiet host); the
 2026-12-19 host was under heavy parallel load, so bytes were
 re-measured and times were not. The file
@@ -378,13 +423,13 @@ a crashed drainer drain first. The append
 itself is a `python3` heredoc: monotonic `seq` under the lock,
 JSON-escaped note, `fsync` before the render. Build renderer if
 missing/stale (`rustc` from PATH or `~/.cargo/bin`); optional
-`MICRO=1` echo of the micro code; `ARCH=1` board instead of grid.
+`MICRO=1` echo of the micro code; `ARCH=1` board instead of the fleet GIF.
 Render failure leaves the row saved, debt in `.render-spool`,
 exit 4. End-to-end wall time: 6.6 ms median / 8.6 ms p90 measured
 2026-12-17, **before** the python-append design — a floor, not a
 current claim (see `docs/BENCHMARKS.md`); GIF growth +357 B median
 re-measured 2026-12-19. `update.sh` is build-if-needed + full
-render (compaction). Auto-compact: grid append >128 frames or
+render (compaction). Auto-compact: renderer append >128 frames or
 >256 KB, flowchart stack >64 or >1 MB (`FLEET_COMPACT_FRAMES` /
 `FLEET_COMPACT_BYTES`) triggers a full render instead.
 
@@ -394,7 +439,7 @@ Python + Pillow. Desktop layout (theme-configurable): cell 176×54,
 gap 8, stage-label gutter 96, header 38. Canvas width from the
 widest stage, height from stage count + sessions row + footer. The
 40-cell board measured in BENCHMARKS is 840×686; the shipped
-synthetic example is 840×314 desktop, 400×1372 mobile (the hero).
+synthetic example is 840×314 desktop, 400×1430 mobile (the hero).
 Mobile mode: one full-width cell per row, width 280–480 px (fails
 loudly outside), fonts 13–18 px, full-word triage header that wraps
 instead of abbreviating, full status word per cell; mode is
@@ -449,7 +494,7 @@ comment. Details: `docs/ACCESSIBILITY.md`.
   2,095–2,249 B (2026-12-17); shipped 13-cell example base 28,195 B
   desktop / ~40.7 KB mobile hero, updates +2,346/+2,368/+2,652 B
   (2026-12-19). Readable text cells cost ~7× the ~357 B grid
-  append: grid for machine wire, flowchart for the human board.
+  append: micro grid for machine wire, human rows / flowchart for the human board.
   Writes are tmp+rename atomic under a lock file; serialize
   concurrent updates to the same board through the conductor
   anyway.
@@ -519,9 +564,11 @@ counts re-measured 2026-12-19, wall times dated 2026-12-17):
   v1 5.0, v2 8.6, emoji 18.9. (Token column in that rerun is a
   chars/4 estimate because tiktoken was absent — labelled as such;
   do not quote it as token truth.)
-- **GIF overhead**: grid append +357 B median vs 5,457 B full
-  rewrite (12 lanes); flowchart update ~2.1–2.7 KB vs base; binary
-  512,360 B stripped. Idle drain is zero: no daemon/network.
+- **GIF overhead**: human append +1,537–1,625 B vs 30.5–42.7 KB
+  full rewrite (12–73 lanes, 2026-12-20); micro append +357 B
+  median vs 5,457 B full rewrite (12 lanes, 2026-12-19);
+  flowchart update ~2.1–2.7 KB vs base; binary 581,512 B stripped
+  (2026-12-20). Idle drain is zero: no daemon/network.
   Check-in wall time 6.6 ms median is the dated 2026-12-17 floor
   (pre-python-append); re-measure on a quiet host.
 - **Equivalence caveat**: the token ratios compare different
@@ -581,7 +628,7 @@ chat archaeology to triage.
 
 | file | lines* | role |
 |---|---|---|
-| `main.rs` | ~674 | grid renderer: load, urgency sort, scale cap, shapes, GIF+LZW, append, full render |
+| `main.rs` | — | renderer: human-first rows (default) + micro grid (opt-in), urgency sort, caps, shapes, GIF+LZW, append, full render |
 | `checkin.sh` | ~150 | validate, lock/spool, append JSONL (seq, fsync), build-if-needed, append frames |
 | `update.sh` | ~12 | compaction |
 | `command.py` / `command.sh` | ~400 / 6 | cooperative command verbs: assign/ack/redirect/kill/poll/status |
@@ -590,11 +637,11 @@ chat archaeology to triage.
 | `arch_fleet.py` | ~727 | lane-bound pipeline board, live status, wire update, mobile/alt |
 | `micro.py` | ~186 | v1 grammar, registry, rollup, display |
 | `codec.py` | ~104 | v2 wire, task grammar, dictionary |
-| `theme.py` | ~109 | theme presets + layout, shared by grid/board |
+| `theme.py` | ~109 | theme presets + layout, shared by GIF/board (grid keys micro-only) |
 | `bench_tokens.py` | ~289 | reproducible bytes/tokens benchmark (seeded corpus, bench hash) |
-| `tests/` | 11 files | hermetic: grid, micro, codec, flowchart, theme, panel, gate, command, mobile/a11y, scale/3-sec proxy, install |
+| `tests/` | 11 files | hermetic: human legibility, grid/micro, codec, flowchart, theme, panel, gate, command, mobile/a11y, scale/3-sec proxy, install, stress, study kit |
 | `examples/` | 6 + adapters/ | synthetic check-ins, flowchart spec, arch map, lane registry, theme; adapter snippets |
-| `assets/` | demo.gif + flowchart.gif | synthetic heroes: grid demo; mobile flowchart board |
+| `assets/` | demo.gif + flowchart.gif | synthetic heroes: human-first demo (400×398); mobile flowchart board |
 | `SKILL.md` | — | agent skill: when to check in, commands, never fake freshness, triage |
 
 *Line counts as of 2026-12-19 (v0.2 working tree); they drift —

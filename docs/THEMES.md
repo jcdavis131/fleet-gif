@@ -1,7 +1,10 @@
 # Themes — customizable colors & UI
 
-One config drives all three surfaces identically: grid (`main.rs`),
-flowchart (`flowchart.py`), architecture board (`arch_fleet.py`).
+One config drives all three surfaces: fleet GIF (`main.rs`,
+human-first rows by default; grid keys apply to the opt-in micro
+grid), flowchart (`flowchart.py`), architecture board
+(`arch_fleet.py`). Palette + header show/hide apply everywhere;
+layout/glyph keys are surface-specific (below).
 Preset parity between Rust and Python is test-enforced (`tests/test_theme.py`).
 
 ## Presets
@@ -12,7 +15,7 @@ vermillion/pink, distinguishable under common color-vision deficiencies) ·
 ## Gallery + example themes (v0.3)
 
 [examples/themes/](../examples/themes/README.md) renders one synthetic
-fleet (`assets/demo-checkins.jsonl`, `!2 F1 B2 W6 D25`, done collapsed)
+fleet (`assets/demo-checkins.jsonl`, 2 needs-human / 1 failed / 2 blocked / 6 working / 25 done, human-first native 400×398, done collapsed to one row)
 in every preset plus four JSON-only example themes — usable today via
 `--theme examples/themes/<name>.json`, no code change:
 
@@ -30,14 +33,15 @@ fails loud (unknown preset) and the file path is the invocation. All
 eight gallery files pass `theme.py` validation (ink/bg contrast
 14.2–21.0 measured, status colors pairwise distinct, glyphs distinct)
 and pin the same grid geometry (`grid_cols 4, grid_cell_w 48,
-grid_cell_h 28`) so renders compare like with like; preset colors in
+grid_cell_h 28`, micro mode only) so micro renders compare like
+with like; preset colors in
 `dark/light/colorblind/high-contrast.json` are unchanged from the
 built-ins. Rationale + proxy metrics: [VISUAL.md](VISUAL.md).
 
 ## Pick a theme (precedence: CLI > env > file > dark)
 ```sh
 ./fleet-gif --theme colorblind checkins.jsonl fleet.gif
-FLEET_THEME=light ./checkin.sh scout lane working "note"   # grid append honors it
+FLEET_THEME=light ./checkin.sh scout lane working "note"   # append honors it
 python3 flowchart.py --theme high-contrast render spec.json out.gif
 python3 flowchart.py --theme ./my-theme.json update spec.json out.gif "te done 2100"
 ./fleet-gif --theme light print-theme    # resolved palette + geometry
@@ -61,18 +65,21 @@ sidecar, so stacked cells never repaint in the wrong palette.
 - Colors (hex `#rgb`/`#rrggbb`): `bg ink muted arrow border working done
   blocked failed needs_human stalled pulse header_ok header_warn header_alert`.
   Header triage colors are separate from status colors.
-- Layout: `grid_*` = grid geometry (cols/cell/gap/header);
+- Layout: `grid_*` = micro-grid geometry (cols/cell/gap/header,
+  `FLEET_MICRO=1` only — human rows are fixed ~400px geometry);
   `cell_w/cell_h/gap/header_h/label_w` = flowchart/board geometry.
-- Glyphs: any A–Z letter per status (grid 3×5 font covers A–Z + digits;
-  flowchart shows the glyph in the cell label + footer legend). Color is
-  never the only signal.
-- `header.show:false` removes the triage strip (grid header height 0).
+- Glyphs: any A–Z letter per status (micro grid 3×5 font covers
+  A–Z + digits; flowchart shows the glyph in the cell label +
+  footer legend). Human rows always show the full status word.
+  Color is never the only signal.
+- `header.show:false` removes the header band/strip (height 0).
 
 ## Mechanics / limits
-- Grid palette is baked into the GIF header. Appending with a different
+- Palette is baked into the GIF header. Appending with a different
   theme detects the palette mismatch and falls back to full render
-  (compaction) instead of painting new cells in old colors. Same-theme
-  append stays ~200–300 B.
-- Changing grid geometry likewise compacts when cells no longer fit.
+  (compaction) instead of painting new rows in old colors.
+- Changing micro grid geometry likewise compacts when cells no
+  longer fit; switching human↔micro compacts (mode-distinct layout
+  signatures).
 - Zero added dependencies: Rust parses the same JSON/env itself;
   `theme.py` is stdlib-only. Idle drain still 0.

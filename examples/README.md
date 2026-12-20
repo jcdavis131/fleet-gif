@@ -17,11 +17,11 @@ python3 flowchart.py render examples/flowchart.spec.json /tmp/board.gif
 
 | file | what it is |
 |---|---|
-| `checkins.jsonl` | Synthetic fleet (8 lanes: 1 needs-human, 1 failed, 1 blocked, 3 working, 2 done). The installer's smoke test renders it. It is **not** the README demo source: `assets/demo.gif` renders the synthetic 36-lane fleet in `assets/demo-checkins.jsonl` (2 needs-human, 1 failed, 2 blocked, 6 working, 25 done), shown at 3× in the README. |
+| `checkins.jsonl` | Synthetic fleet (8 lanes: 1 needs-human, 1 failed, 1 blocked, 3 working, 2 done). The installer's smoke test renders it. It is **not** the README demo source: `assets/demo.gif` renders the synthetic 36-lane fleet in `assets/demo-checkins.jsonl` (2 needs-human, 1 failed, 2 blocked, 6 working, 25 done), native 400×398 human-first in the README. |
 | `flowchart.spec.json` | Architecture flowchart spec (stages → cells + sessions row). Renders the mobile board in `assets/flowchart.gif`. |
 | `arch-map.json` | Same idea, wired to live lanes: cell color follows the named lane's latest check-in. |
 | `micro-lanes.json` | Example lane-code registry for the micro wire. The installer seeds your real `micro-lanes.json` from this; edit the codes for your fleet. |
-| `theme.json` | Example custom theme (colorblind preset, 4-column grid, custom glyphs). See [docs/THEMES.md](../docs/THEMES.md). |
+| `theme.json` | Example custom theme (colorblind preset; grid/glyph keys apply to the opt-in micro grid, palette to human rows). See [docs/THEMES.md](../docs/THEMES.md). |
 
 Try the micro wire against the example registry:
 

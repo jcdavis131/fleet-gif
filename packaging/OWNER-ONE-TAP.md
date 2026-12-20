@@ -12,7 +12,7 @@ the tap is a normal git repo you control.
 Set once:
 
 ```sh
-VERSION=v0.4.0          # product release tag (crate version is separate)
+VERSION=v0.5.0          # product release tag (crate version is separate)
 cd ~/workspace/fleet-gif-repo   # or your checkout of jcdavis131/fleet-gif
 python3 packaging/validate.py --version "$VERSION"
 # expect: verdict BLOCKED-OWNER, 0 defects (tag + sha256 + accounts only)

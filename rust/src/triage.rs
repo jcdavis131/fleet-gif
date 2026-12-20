@@ -1,9 +1,14 @@
 //! Triage: urgency ranking, exact header counts, header tiers.
 //!
-//! The header answers, in order: who needs me (`!n`), what's failed or
-//! blocked (`Fn Bn`), what's moving (`Wn`), what's done (`Dn`), what's
-//! stale (`Sn`), plus errors (`En`: malformed ingest lines *and*
-//! future-dated lanes) and a `HHMMZ` freshness stamp.
+//! Human-first by default: the header speaks plain words —
+//! `NEEDS YOU 1 FAILED 1 BLOCKED 1 WORKING 3 DONE 2` (plus `STALE n`
+//! / `ERRORS n` when present) — never the cryptic `!1 F1 B1 W3 D2`
+//! codes. The old micro label survives only as an explicit opt-in
+//! ([`micro_header_label`], selected by the renderer's
+//! `FLEET_GIF_MICRO=1` env var) for agent-to-agent surfaces; it is
+//! also the machine signature ([`triage_sig`]), which no human reads.
+//! Exceptions are named, not just counted: [`exceptions_summary`]
+//! lists the actual lane names that need attention.
 //! Tier colors: red = a human is needed, a lane failed, the fleet is
 //! empty, the data itself is bad (ingest errors / future stamps), or
 //! the whole fleet has been silent >60m — garbage and silence never
@@ -99,7 +104,7 @@ pub fn tier(fleet: &Fleet, now: i64) -> Tier {
 }
 
 /// Total header error count: malformed ingest lines plus future-dated
-/// lanes (both are "the data is lying", shown as one exact `En`).
+/// lanes (both are "the data is lying", shown as one exact count).
 pub fn error_count(fleet: &Fleet, now: i64) -> usize {
     fleet.ingest_errors + counts(fleet, now).future
 }
@@ -141,11 +146,87 @@ pub fn sorted_lanes(fleet: &Fleet, now: i64) -> Vec<&Lane> {
     v
 }
 
-/// Exact-count header label, e.g. `!1 F1 B1 W3 D2`. Counts are never
-/// abbreviated (`D1234`, never `D1K`) and never clipped — geometry
-/// widens to fit this string. Main four always show (including zeros);
-/// `F`/`S`/`E` appear when present.
+/// The plain-word status a human reads on a cell / in a list.
+/// Future-dated and unknown lanes read FAILED (fail visible, counted
+/// with failed); stale working reads STALE, never WORKING.
+pub fn status_word(lane: &Lane, now: i64) -> &'static str {
+    if lane.is_future(now) {
+        return "FAILED";
+    }
+    match lane.status {
+        Status::NeedsHuman => "NEEDS YOU",
+        Status::Failed | Status::Unknown => "FAILED",
+        Status::Blocked => "BLOCKED",
+        Status::Working if lane.is_stale(now) => "STALE",
+        Status::Working => "WORKING",
+        Status::Done => "DONE",
+    }
+}
+
+/// Human display counts: each lane counted exactly once, in the
+/// category its status word names — stale working counts as STALE
+/// (not also WORKING), future-dated/unknown as FAILED. `future`
+/// still reports how many of the FAILED are future stamps, and
+/// ingest errors are reported separately by callers, so the legend
+/// partitions the fleet and a human can add it up. (Micro counts
+/// keep the old overlapping W/S semantics; see [`counts`].)
+pub fn display_counts(fleet: &Fleet, now: i64) -> Counts {
+    let mut k = Counts::default();
+    for lane in &fleet.lanes {
+        if lane.is_future(now) {
+            k.future += 1;
+        }
+        match status_word(lane, now) {
+            "NEEDS YOU" => k.needs_human += 1,
+            "FAILED" => k.failed += 1,
+            "BLOCKED" => k.blocked += 1,
+            "STALE" => k.stale += 1,
+            "WORKING" => k.working += 1,
+            _ => k.done += 1,
+        }
+    }
+    k
+}
+
+/// Exact-count header label in plain words, e.g.
+/// `NEEDS YOU 1 FAILED 1 BLOCKED 1 WORKING 3 DONE 2`. Counts are
+/// never abbreviated (`DONE 1234`, never `DONE 1K`) and never
+/// clipped — geometry widens to fit. Needs-you/blocked/working/done
+/// always show (including zeros, so "nothing needs you" is stated,
+/// not implied by absence); `FAILED`/`STALE`/`ERRORS` appear when
+/// present.
 pub fn header_label(fleet: &Fleet, now: i64) -> String {
+    header_label_for(fleet, now, false)
+}
+
+/// Header label in the requested dialect: human words by default,
+/// micro codes only when `micro` is explicitly opted into.
+pub fn header_label_for(fleet: &Fleet, now: i64, micro: bool) -> String {
+    if micro {
+        return micro_header_label(fleet, now);
+    }
+    let k = display_counts(fleet, now);
+    let mut parts: Vec<String> = vec![format!("NEEDS YOU {}", k.needs_human)];
+    if k.failed > 0 {
+        parts.push(format!("FAILED {}", k.failed));
+    }
+    parts.push(format!("BLOCKED {}", k.blocked));
+    parts.push(format!("WORKING {}", k.working));
+    parts.push(format!("DONE {}", k.done));
+    if k.stale > 0 {
+        parts.push(format!("STALE {}", k.stale));
+    }
+    // Ingest errors only: future stamps already counted as FAILED.
+    if fleet.ingest_errors > 0 {
+        parts.push(format!("ERRORS {}", fleet.ingest_errors));
+    }
+    parts.join(" ")
+}
+
+/// The old cryptic label (`!1 F1 B1 W3 D2`), kept only for explicit
+/// micro opt-in (`FLEET_GIF_MICRO=1`) and the machine triage
+/// signature. Never the human default.
+pub fn micro_header_label(fleet: &Fleet, now: i64) -> String {
     let k = counts(fleet, now);
     let mut parts: Vec<String> = vec![format!("!{}", k.needs_human)];
     if k.failed > 0 {
@@ -164,14 +245,120 @@ pub fn header_label(fleet: &Fleet, now: i64) -> String {
     parts.join(" ")
 }
 
-/// `HHMMZ` UTC freshness stamp from epoch seconds.
+/// One-line plain-word verdict for the big header type: the single
+/// most urgent fact, e.g. `1 NEEDS YOU`, `2 BLOCKED`, `ALL CLEAR`.
+/// Silence is named too — old news never reads as an all-clear.
+pub fn verdict(fleet: &Fleet, now: i64) -> String {
+    if fleet.is_empty() {
+        return "NO LANES YET".to_string();
+    }
+    let k = display_counts(fleet, now);
+    let errors = fleet.ingest_errors;
+    if k.needs_human > 0 {
+        format!("{} NEEDS YOU", k.needs_human)
+    } else if k.failed > 0 {
+        format!("{} FAILED", k.failed)
+    } else if errors > 0 {
+        format!("{} DATA ERRORS", errors)
+    } else if k.blocked > 0 {
+        format!("{} BLOCKED", k.blocked)
+    } else if k.stale > 0 {
+        format!("{} STALE", k.stale)
+    } else if newest_ts(fleet)
+        .is_some_and(|newest| now.saturating_sub(newest) > crate::model::STALE_AFTER_SECS)
+    {
+        "STALE NEWS".to_string()
+    } else {
+        "ALL CLEAR".to_string()
+    }
+}
+
+/// Exception lanes (rank <= 3) in display order: the lanes a human
+/// may need to act on, named rather than merely counted.
+pub fn exceptions(fleet: &Fleet, now: i64) -> Vec<&Lane> {
+    sorted_lanes(fleet, now)
+        .into_iter()
+        .filter(|l| is_exception(l, now))
+        .collect()
+}
+
+/// Names per exception group shown before `+N more` takes over.
+/// Header counts stay exact regardless; this only bounds the
+/// named list so one huge fleet cannot widen the canvas without
+/// limit (the exception cells themselves still show individually
+/// up to the display cap).
+pub const MAX_NAMED_PER_GROUP: usize = 6;
+
+/// `NEEDS YOU: publish  FAILED: predict  BLOCKED: fanout` — every
+/// exception group with its lane names, in urgency order. Empty
+/// string when there are no exceptions (callers state the clear
+/// case in their own words).
+pub fn exceptions_summary(fleet: &Fleet, now: i64) -> String {
+    let mut groups: Vec<(&'static str, Vec<&str>)> = Vec::new();
+    for lane in exceptions(fleet, now) {
+        let word = status_word(lane, now);
+        match groups.iter_mut().find(|g| g.0 == word) {
+            Some(g) => g.1.push(lane.lane.as_str()),
+            None => groups.push((word, vec![lane.lane.as_str()])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(word, names)| {
+            let shown = &names[..names.len().min(MAX_NAMED_PER_GROUP)];
+            let mut s = format!("{}: {}", word, shown.join(", "));
+            if names.len() > shown.len() {
+                s.push_str(&format!(", +{} more", names.len() - shown.len()));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// Legend entries for the on-canvas color key: every status word
+/// with its exact count, in urgency order, zeros included so the
+/// key explains every color a cell can wear. `ERRORS` joins only
+/// when present (it shares the failed color). The renderer pairs
+/// each word with its color chip; the words here are the same
+/// plain words [`header_label`] uses, so legend and counts agree
+/// by construction.
+pub fn legend_entries(fleet: &Fleet, now: i64) -> Vec<(&'static str, usize)> {
+    let k = display_counts(fleet, now);
+    let mut entries = vec![
+        ("NEEDS YOU", k.needs_human),
+        ("FAILED", k.failed),
+        ("BLOCKED", k.blocked),
+        ("WORKING", k.working),
+        ("DONE", k.done),
+        ("STALE", k.stale),
+    ];
+    if fleet.ingest_errors > 0 {
+        entries.push(("ERRORS", fleet.ingest_errors));
+    }
+    entries
+}
+
+/// `HHMMZ` UTC freshness stamp from epoch seconds (micro dialect).
 pub fn stamp_hhmmz(now: i64) -> String {
     let day = now.rem_euclid(86_400);
     format!("{:02}{:02}Z", day / 3600, (day % 3600) / 60)
 }
 
+/// Plain freshness stamp for humans: `14:32 UTC`.
+pub fn stamp_hhmm_utc(now: i64) -> String {
+    let day = now.rem_euclid(86_400);
+    format!("{:02}:{:02} UTC", day / 3600, (day % 3600) / 60)
+}
+
 /// Triage signature: counts + tier. When this changes, frame 0 must be
 /// re-rendered (compaction); when it does not, delta frames suffice.
+/// Machine-read only, so it keeps the compact micro form — the
+/// human label is for eyes, this is for change detection.
 pub fn triage_sig(fleet: &Fleet, now: i64) -> String {
-    format!("{}|{}", header_label(fleet, now), tier(fleet, now).name())
+    format!(
+        "{}|{}",
+        micro_header_label(fleet, now),
+        tier(fleet, now).name()
+    )
 }

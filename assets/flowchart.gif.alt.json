@@ -3,11 +3,11 @@
  "health": "alert",
  "stale": false,
  "errors": 0,
- "as_of": "2026-12-20T17:58:03Z",
+ "as_of": "2026-12-20T18:39:40Z",
  "triage": [
   {
    "status": "needs_human",
-   "label": "!NEEDS",
+   "label": "NEEDS YOU",
    "count": 1
   },
   {
@@ -185,5 +185,5 @@
   "done": "D"
  },
  "reading_order": "triage header, then stages top to bottom, cells in order, sessions last",
- "alt_text": "EXAMPLE PIPELINE architecture flowchart (synthetic)\nTriage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T17:58:03Z.\nNeeds attention first:\n- Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)\n- Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)\n- Fanout [fan] blocked: 5.4k pages; scaling 2.05x (stage CURATE)\nStages in reading order:\nSOURCE:\n- Ingest [ing] done: 2100 labels; gate: dedup\n- Index sample [idx] done: 80 units; stratified\n- Expert panel [exp] done: 10/10 shape; 0/10 scale as-is\nCURATE:\n- Agreement audit [oa] done: 87% vs 85; gate PASS (example)\n- Student cascade [cur] working: training; kill (85\n- Fanout [fan] blocked: 5.4k pages; scaling 2.05x\nPUBLISH:\n- Repo readiness [pub] needs_human: staged; license decision\n- Paper draft [pap] working: drafted; do not submit yet\n- Predict lane [prd] failed: greedy; dead end (example)\nSESSIONS:\n- Main chat [main] working: always-on; chief\n- Side chat [side] working: semi-permanent; brainstorm\n- Voice call [voice] working: live; decisions\n- Fleet lanes [fleet] done: micro wire; done-)next\nLegend: N=needs_human, F=failed, B=blocked, W=working, D=done. Status is also written in words on every cell; color is never the only signal.\n"
+ "alt_text": "EXAMPLE PIPELINE architecture flowchart (synthetic)\nTriage: NEEDS YOU 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T18:39:40Z.\nNeeds attention first:\n- Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)\n- Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)\n- Fanout [fan] blocked: 5.4k pages; scaling 2.05x (stage CURATE)\nStages in reading order:\nSOURCE:\n- Ingest [ing] done: 2100 labels; gate: dedup\n- Index sample [idx] done: 80 units; stratified\n- Expert panel [exp] done: 10/10 shape; 0/10 scale as-is\nCURATE:\n- Agreement audit [oa] done: 87% vs 85; gate PASS (example)\n- Student cascade [cur] working: training; kill (85\n- Fanout [fan] blocked: 5.4k pages; scaling 2.05x\nPUBLISH:\n- Repo readiness [pub] needs_human: staged; license decision\n- Paper draft [pap] working: drafted; do not submit yet\n- Predict lane [prd] failed: greedy; dead end (example)\nSESSIONS:\n- Main chat [main] working: always-on; chief\n- Side chat [side] working: semi-permanent; brainstorm\n- Voice call [voice] working: live; decisions\n- Fleet lanes [fleet] done: micro wire; done-)next\nLegend: N means needs you, F means failed, B means blocked, W means working, D means done. Status is also written in words on every cell; color is never the only signal.\n"
 }

@@ -51,7 +51,13 @@ try:
     metrics.append("plan: 24 participants x 8 trials, no repeats, "
                     "static/animated balanced 12/12 per scenario")
 
-    truth = json.load(open(os.path.join(kit1, "ground_truth.json")))["scenarios"]
+    gt_doc = json.load(open(os.path.join(kit1, "ground_truth.json")))
+    assert "human-first" in gt_doc["mode"], gt_doc.get("mode")
+    truth = gt_doc["scenarios"]
+    # stimuli are the human default: ~400px wide (widens only so exact
+    # header counts never clip), never the 170px micro grid
+    for name, gt in truth.items():
+        assert 400 <= gt["frame0_px"][0] <= 440, (name, gt["frame0_px"])
     assert len(truth) == 8
     assert truth["flood100"]["q3_count_bucket"] == "20+"
     assert truth["all_clear"]["q2_urgent"] == "none"

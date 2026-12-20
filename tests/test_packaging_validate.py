@@ -20,7 +20,7 @@ def validate(root, *extra):
     return o.returncode, json.loads(o.stdout)
 
 
-code, rep = validate(ROOT, "--version", "v0.4.0")
+code, rep = validate(ROOT, "--version", "v0.5.0")
 statuses = {(r["channel"], r["check"]): r["status"] for r in rep["results"]}
 assert rep["verdict"] in ("BLOCKED-OWNER", "READY"), rep["verdict"]
 assert not [r for r in rep["results"] if r["status"] == "DEFECT"], rep
@@ -56,10 +56,10 @@ try:
         ("bad-license", "license SPDX", "rust/Cargo.toml",
          'license = "Apache-2.0"', 'license = "Proprietary"'),
         ("long-desc", "desc", "packaging/homebrew/fleet-gif.rb",
-         'desc "Whole agent fleet in one tiny animated GIF; '
-         'silence renders as a stall"',
-         'desc "The whole agent fleet in one tiny animated GIF that '
-         'renders silence as a stall for everyone"'),
+         'desc "Whole agent fleet in one GIF, in plain words; '
+         'silence is a stall"',
+         'desc "The whole agent fleet in one animated GIF in plain '
+         'words that renders silence as a stall for everyone"'),
         ("runtime-drift", "runtime files", "packaging/homebrew/fleet-gif.rb",
          '"sync.py", ', ''),
     ]

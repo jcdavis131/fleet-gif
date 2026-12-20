@@ -1,5 +1,5 @@
 EXAMPLE PIPELINE architecture flowchart (synthetic)
-Triage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T17:58:03Z.
+Triage: NEEDS YOU 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T18:39:40Z.
 Needs attention first:
 - Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)
 - Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)
@@ -22,4 +22,4 @@ SESSIONS:
 - Side chat [side] working: semi-permanent; brainstorm
 - Voice call [voice] working: live; decisions
 - Fleet lanes [fleet] done: micro wire; done-)next
-Legend: N=needs_human, F=failed, B=blocked, W=working, D=done. Status is also written in words on every cell; color is never the only signal.
+Legend: N means needs you, F means failed, B means blocked, W means working, D means done. Status is also written in words on every cell; color is never the only signal.

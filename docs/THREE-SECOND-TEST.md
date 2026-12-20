@@ -7,18 +7,22 @@
 
 **Status: NOT YET RUN. No human has taken this test, so fleet-gif makes
 no human 3-second comprehension claim.** What exists today is a machine
-proxy (`tests/test_scale_3sec.py`) that checks preconditions for a fast
-glance — display cap, exception visibility, first-frame triage, shape
-distinctness, contrast, bounded append bytes. A proxy passing is not a
+proxies (`tests/test_human_legibility.py` plain-word OCR on the
+human default; `tests/test_scale_3sec.py` micro-mode scale) that
+check preconditions for a fast glance — display cap, exception
+visibility, first-frame triage, shape distinctness, contrast,
+bounded append bytes. A proxy passing is not a
 person understanding. This document is the protocol for earning (or
 killing) the claim with real people; until it is run and scored, every
 "3-second" mention in this repo means the design target, not a result.
 
-## Ready-to-run kit (v0.4)
+## Ready-to-run kit (v0.5.0, human-first stimuli)
 
 `study/` makes this protocol runnable without changing it:
 `study/gen_stimuli.py` generates the 8 synthetic scenarios below
-(GIF + static frame-0 PNG, ground truth cross-checked against the
+rendered human-first (~400px plain-word rows; FLEET_MICRO stripped
+from the renderer env — the study measures the shipped default,
+not the opt-in codebook) (GIF + static frame-0 PNG, ground truth cross-checked against the
 renderer's triage line, seeded counterbalanced `session_plan.csv`,
 sha256 manifest), `study/RECRUITMENT.md` is the posting / screener /
 consent / verbatim facilitator script, and `study/score.py` scores a
@@ -29,7 +33,7 @@ real participants are recruited and scored.
 
 ## The claim under test
 
-> A person who has never seen fleet-gif, shown the grid GIF (frame 0,
+> A person who has never seen fleet-gif, shown the fleet GIF (frame 0,
 > static) for 3 seconds, can then correctly say: (1) whether a human is
 > needed, (2) the most urgent problem present, and (3) roughly how much
 > of the fleet is moving vs done vs stuck.
@@ -52,7 +56,8 @@ discrimination (shape language); stale detection; count accuracy at
 - **Color-vision arm:** recruit ≥ 6 participants with color-vision
   deficiency (self-report + Ishihara screen if available), run the
   `colorblind` theme and the default theme as separate conditions.
-  Shape language (double frame `!`, pause bars, X, dotted S) is the
+  Word + shape language (status words, double frame `!`, pause
+  bars, X, dotted frame) is the
   hypothesis; this arm tests it. Do not pool with the main arm.
 - Consent: plain-language form, what is recorded (answers + timing
   only), right to stop, compensation stated up front, no deception.
@@ -79,15 +84,15 @@ discrimination (shape language); stale detection; count accuracy at
 - Conditions: **static frame 0** (primary — thumbnails/animation-off)
   vs **animated loop** (secondary). Same scenario never in both
   conditions for one participant.
-- **Mobile arm (v0.2):** the ≤480 px vertical board
-  (`flowchart.py render --mobile --width 400`, the shipped hero
-  format) and the grid GIF at phone width (~390 CSS px) are separate
+- **Mobile arm:** the ≤480 px vertical board
+  (`flowchart.py render --mobile --width 400`) and the human-first
+  fleet GIF at phone width (~390 CSS px, its native width) are separate
   conditions, not pooled with desktop: legibility at phone scale is
   part of the claim. Record rendered px size per condition; alt-text
   sidecars are *not* shown in the visual arm (a screen-reader arm
   using `.alt.txt` is a different claim, scored separately).
 - Display: fixed size on screen (record px size + viewing distance;
-  default: render at 2× native, ~60 cm). No zooming, no legend, no
+  default: native 400px width, ~60 cm). No zooming, no legend, no
   explanation of colors/shapes before the naive arm. A one-line task
   framing only: "This image shows a fleet of software agents."
 - Exposure: stimulus 3.0 s, then a blank/mask screen. Answers after

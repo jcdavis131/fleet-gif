@@ -52,7 +52,7 @@ def flowchart_checks(td):
     # triage header: full words, every line fits the canvas, alert on frame 0
     hdr = fc._mobile_header(SPEC, w)
     triage = " ".join(hdr["triage_lines"])
-    for label in ("!NEEDS 1", "FAILED 1", "BLOCKED 1", "WORKING 2", "DONE 1"):
+    for label in ("NEEDS YOU 1", "FAILED 1", "BLOCKED 1", "WORKING 2", "DONE 1"):
         assert label in triage, triage
     d = ImageDraw.Draw(Image.new("RGB", (w, 8)))
     for line in hdr["title_lines"] + hdr["triage_lines"]:
@@ -73,7 +73,7 @@ def flowchart_checks(td):
     assert im.convert("RGB").getpixel((1, 12)) != RED  # now WARN (blocked)
     # alt sidecars tracked the updates (never describe the previous state)
     alt = open(os.path.join(td, "m.gif.alt.txt")).read()
-    assert "!NEEDS 0" in alt and "FAILED 0" in alt and "Publish [d] done" in alt, alt
+    assert "NEEDS YOU 0" in alt and "FAILED 0" in alt and "Publish [d] done" in alt, alt
 
     # reduced motion: single frame forever, alt + GIF comment stay fresh
     rout = os.path.join(td, "r.gif")
@@ -82,8 +82,8 @@ def flowchart_checks(td):
     fc.stack_update(SPEC, rout, "d", "done", "shipped")
     im = Image.open(rout)
     assert im.n_frames == 1, "reduced-motion board stacked a frame"
-    assert b"!NEEDS 0" in im.info.get("comment", b""), im.info
-    assert "!NEEDS 0" in open(os.path.join(td, "r.gif.alt.txt")).read()
+    assert b"NEEDS YOU 0" in im.info.get("comment", b""), im.info
+    assert "NEEDS YOU 0" in open(os.path.join(td, "r.gif.alt.txt")).read()
     st = json.load(open(rout + ".state.json"))
     assert st["_mobile"] and st["_reduced_motion"] and st["_alt"], st
 
@@ -93,7 +93,7 @@ def flowchart_checks(td):
     im = Image.open(png)
     assert im.format == "PNG" and im.size[0] == 360 and info["frames"] == 1
     txt = open(info["alt_txt"]).read()
-    order = [txt.index(s) for s in ("!NEEDS", "FAILED", "BLOCKED", "WORKING", "DONE")]
+    order = [txt.index(s) for s in ("NEEDS YOU", "FAILED", "BLOCKED", "WORKING", "DONE")]
     assert order == sorted(order), txt
     assert txt.index("Needs attention first:") < txt.index("Stages in reading order:")
     for wire in ("a", "b", "c", "d", "e", "main"):
@@ -127,7 +127,7 @@ def flowchart_checks(td):
     o = subprocess.run([sys.executable, os.path.join(ROOT, "flowchart.py"),
                         "alt", spec_path], capture_output=True, text=True)
     assert o.returncode == 0 and o.stdout.startswith(SPEC["title"]), o.stdout
-    assert "Triage: !NEEDS 1" in o.stdout
+    assert "Triage: NEEDS YOU 1" in o.stdout
     o = subprocess.run([sys.executable, os.path.join(ROOT, "flowchart.py"),
                         "render", spec_path, os.path.join(td, "cli.gif"),
                         "--mobile", "--reduced-motion", "--alt"],
@@ -178,7 +178,7 @@ def counterexample_checks(td):
     fc.export_static(done_spec, root + ".png")
     gif_alt = open(root + ".gif.alt.txt").read()
     png_alt = open(root + ".png.alt.txt").read()
-    assert "!NEEDS 1" in gif_alt and "!NEEDS 0" in png_alt, (gif_alt, png_alt)
+    assert "NEEDS YOU 1" in gif_alt and "NEEDS YOU 0" in png_alt, (gif_alt, png_alt)
     assert Image.open(root + ".png").text["Description"] == png_alt
     fc.stack_update(SPEC, root + ".gif", "d", "done", alt=True)
     assert open(root + ".png.alt.txt").read() == png_alt, "gif update clobbered png alt"
@@ -222,7 +222,7 @@ def counterexample_checks(td):
         bar="b\u202egnp.exe", status="needs_human")
     evil["_as_of"] = int(time.time())
     txt = fc.alt_text(evil)
-    assert txt.count("\nTriage:") == 1 and "Triage: !NEEDS 1" in txt, txt
+    assert txt.count("\nTriage:") == 1 and "Triage: NEEDS YOU 1" in txt, txt
     assert "<script" not in txt and '"' not in txt and "\u202e" not in txt, txt
     assert all("\n" not in c["component"] and "\n" not in c["metric"]
                for st in fc.alt_json(evil)["stages"] for c in st["cells"])
@@ -357,7 +357,7 @@ def arch_checks(td):
     im = Image.open(mout)
     assert im.size[0] <= 480 and im.n_frames == 1, (im.size, im.n_frames)
     txt = open(os.path.join(td, "am.gif.alt.txt")).read()
-    assert "Triage: !NEEDS 0, FAILED 1, BLOCKED 1, STALLED 0, WORKING 1, DONE 3" in txt, txt
+    assert "Triage: NEEDS YOU 0, FAILED 1, BLOCKED 1, STALLED 0, WORKING 1, DONE 3" in txt, txt
     assert "Health: alert" in txt and "Fanout [fan] blocked" in txt
     data = json.load(open(os.path.join(td, "am.gif.alt.json")))
     assert [c["lane"] for c in data["attention"]] == ["predict", "fanout"]

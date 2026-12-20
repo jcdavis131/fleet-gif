@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Stress test: 100 / 1,000 / 6,000-lane synthetic fleets + burst.
 
+Runs in MICRO mode (FLEET_MICRO=1): bench_stress OCRs the coded header
+and asserts the micro kill lines (append <=650B, GIF <=40KB). Human
+default renders are larger by design (400px plain-word rows; measured
+in tests/test_human_legibility.py) -- those bounds do not apply there.
+Burst/spool/seq assertions are mode-independent and run as-is.
+
 Covers what tests/test_scale_3sec.py does not: seeded realistic mixes
 at 100/1,000/6,000 lanes with render time/CPU, GIF size, append bytes,
 first-frame exact counts OCR'd from pixels vs ground truth,
@@ -21,6 +27,7 @@ known-defect downgrade; a lost row fails the suite.
 """
 import json, os, shutil, subprocess, sys, tempfile, time
 os.environ["FLEET_VERBOSE"]="1"
+os.environ["FLEET_MICRO"]="1"  # micro kill lines / coded OCR (see docstring)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)

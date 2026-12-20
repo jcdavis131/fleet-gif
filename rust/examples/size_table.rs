@@ -7,7 +7,9 @@
 //! `agent{i%5}`, lanes `lane{i}`, notes `synthetic note {i}`, all
 //! stamped 60s before `now` — the same mix as tests/acceptance.rs
 //! `fleet_of`. The demo row is tests/fixtures/checkins.jsonl verbatim (copy of examples/checkins.jsonl)
-//! (!1 F1 B1 W3 D2). 10 animation phases throughout. GIF bytes are
+//! (NEEDS YOU 1 FAILED 1 BLOCKED 1 WORKING 3 DONE 2). Human-first
+//! rendering throughout (done collapsed; `Folded` is overflow only).
+//! 10 animation phases throughout. GIF bytes are
 //! deterministic and profile-independent.
 
 use fleet_gif_core::gif::decode;
@@ -70,5 +72,5 @@ fn main() {
         row(&format!("cycle mix n={}", n), &fleet_of(n));
     }
     let demo = parse_jsonl(include_str!("../tests/fixtures/checkins.jsonl"));
-    row("fixtures/checkins.jsonl (!1 F1 B1 W3 D2)", &demo);
+    row("fixtures/checkins.jsonl (demo fleet)", &demo);
 }

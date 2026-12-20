@@ -16,8 +16,10 @@ the human study would show (study/gen_stimuli.py SCENARIOS):
   * grayscale shape: band cells differ in luminance pattern, not only
     hue (fills alone are NOT luminance-distinct: needs vs done ~2 gray
     levels apart, so the glyph/frame pattern must carry it)
-  * study-scenario sanity: every scenario renders display<=60 with the
-    header color its ground truth implies
+  * study-scenario sanity: every scenario renders human-first
+    (400px, display<=24 rows) with the header color its ground
+    truth implies -- stimuli are what a human would be shown, so
+    FLEET_MICRO must NOT leak into this render
 
 None of this is human evidence. The human claim stays NOT YET RUN until
 docs/THREE-SECOND-TEST.md is run with real participants.
@@ -55,8 +57,10 @@ try:
     def render(rows, name):
         jl, gif = os.path.join(d, name + ".jsonl"), os.path.join(d, name + ".gif")
         open(jl, "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("FLEET_MICRO", "FLEET_GIF_MICRO")}
         o = subprocess.run([binp, jl, gif, str(gen.NOW)], check=True,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=env)
         return gif, o.stdout
 
     gifs = {}
@@ -64,10 +68,10 @@ try:
         gif, out = render(gen.rows_for(scen), name)
         gifs[name] = gif
         disp = int(out.split("display=")[1].split()[0])
-        assert disp <= 60, (name, disp)
+        assert disp <= 24, (name, disp)  # 18 named + summaries + done
         im = Image.open(gif); im.seek(0)
         rgb = im.convert("RGB")
-        hdr = Counter(rgb.crop((0, 0, im.size[0], 14)).getdata()) \
+        hdr = Counter(rgb.crop((0, 0, im.size[0], 72)).getdata()) \
             .most_common(1)[0][0]
         assert hdr == HEADER[name], (name, hdr, HEADER[name])
         # header strip identical in every frame
@@ -75,7 +79,7 @@ try:
         try:
             while True:
                 strips.append(im.convert("RGB")
-                              .crop((0, 0, im.size[0], 14)).tobytes())
+                              .crop((0, 0, im.size[0], 72)).tobytes())
                 im.seek(im.tell() + 1)
         except EOFError:
             pass
@@ -84,13 +88,13 @@ try:
         for w in (160, 100, 64):
             t = rgb.resize((w, max(1, round(rgb.size[1] * w / rgb.size[0]))),
                            Image.LANCZOS)
-            hh = max(1, round(14 * w / rgb.size[0]))
+            hh = max(1, round(72 * w / rgb.size[0]))
             px = list(t.crop((0, 0, w, hh)).getdata())
             avg = [sum(c[i] for c in px) / len(px) for i in range(3)]
             near = min((RED, AMBER, GREEN),
                        key=lambda c: sum((avg[i] - c[i]) ** 2 for i in range(3)))
             assert near == HEADER[name], (name, w, avg, near)
-    metrics.append("8 study scenarios: display<=60, header color = ground "
+    metrics.append("8 study scenarios: human 400px display<=24, header color = ground "
                     "truth, header pixel-stable across frames, header "
                     "classifies at 160/100/64px thumbnails")
 
@@ -115,16 +119,21 @@ try:
     metrics.append(f"deuteranopia sim: min pairwise fill distance "
                    f"{worst[0]:.1f} ({worst[1]} vs {worst[2]}) >= 40")
 
-    # grayscale shape: first cell of each band in mixed150, binarized by
-    # deviation from the cell's dominant gray, pairwise pattern distance.
+    # grayscale shape: first ROW of each band in mixed150 (human layout:
+    # rows top 80, h 20, pitch 22), binarized by deviation from the
+    # row's dominant gray, pairwise pattern distance. Status word +
+    # shape glyph must carry it when hue is gone.
     im = Image.open(gifs["mixed150"]); im.seek(0)
     rgb = im.convert("RGB")
-    cols = (im.size[0] - 2) // 42
-    # urgency order puts bands first; find each band's first cell by fill
+    # 400px nominal; widens only so exact header counts never clip
+    # (mixed150 line 2 needs 406px -- widening is the honest move)
+    assert 400 <= im.size[0] <= 440, im.size
     cells = []
-    for i in range(60):
-        x0, y0 = 2 + (i % cols) * 42, 16 + (i // cols) * 26
-        crop = rgb.crop((x0, y0, x0 + 40, y0 + 24))
+    for i in range(24):
+        y0 = 80 + i * 22
+        if y0 + 20 > im.size[1]:
+            break
+        crop = rgb.crop((8, y0, im.size[0] - 8, y0 + 20))
         fill = Counter(crop.getdata()).most_common(1)[0][0]
         cells.append((fill, crop))
     patterns = {}

@@ -7,6 +7,12 @@ NO human results. The human 3-second claim stays NOT YET RUN until real
 participants are recruited (study/RECRUITMENT.md) and scored
 (study/score.py).
 
+Stimuli render HUMAN-FIRST (the v0.5.0 default: ~400px plain-word
+rows), never the FLEET_MICRO=1 cryptic grid -- a human study of a
+codebook nobody ships by default would measure the wrong thing.
+The generator strips FLEET_MICRO/FLEET_GIF_MICRO from the renderer
+environment so ambient env cannot silently change the stimulus.
+
 For each of the 8 pre-registered scenarios it writes, into --out:
   <scenario>.jsonl        synthetic check-ins (fixed `now`)
   <scenario>.gif          animated render (secondary condition)
@@ -159,7 +165,10 @@ def main():
                 f.write(json.dumps(r) + "\n")
         cmd = [binp] + (["--theme", a.theme] if a.theme else []) + \
               [jl, gif, str(NOW)]
-        o = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("FLEET_MICRO", "FLEET_GIF_MICRO")}
+        o = subprocess.run(cmd, check=True, capture_output=True,
+                           text=True, env=env)
         # Cross-check ground truth against the renderer's own triage line,
         # before any session runs (protocol requirement).
         m = re.search(r"triage=!(\d+) F(\d+) B(\d+) W(\d+) D(\d+) S(\d+)",
@@ -188,7 +197,9 @@ def main():
         w.writeheader()
         w.writerows(plan)
     with open(os.path.join(a.out, "ground_truth.json"), "w") as f:
-        json.dump({"synthetic": True, "now": NOW, "theme": a.theme or "default",
+        json.dump({"synthetic": True, "now": NOW,
+                   "mode": "human-first (plain-word rows; not FLEET_MICRO)",
+                   "theme": a.theme or "default",
                    "seed": a.seed, "scenarios": truth}, f, indent=2)
         f.write("\n")
     for fn in sorted(os.listdir(a.out)):
@@ -199,6 +210,7 @@ def main():
                      "bytes": len(data)}
     with open(os.path.join(a.out, "MANIFEST.json"), "w") as f:
         json.dump({"synthetic": True, "human_results": None,
+                   "mode": "human-first (plain-word rows; not FLEET_MICRO)",
                    "note": "Stimuli only. No human has taken this test; "
                            "see docs/THREE-SECOND-TEST.md.",
                    "seed": a.seed, "now": NOW, "participants_planned":

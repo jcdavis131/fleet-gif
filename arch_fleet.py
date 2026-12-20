@@ -215,7 +215,7 @@ def resolved_cells():
 # --- mobile + accessibility (mirrors flowchart.py; kept local so this file
 # stays standalone when copied without flowchart.py) -------------------------
 TRIAGE_ORDER = ("needs_human", "failed", "blocked", "stalled", "working", "done")
-TRIAGE_LABELS = {"needs_human": "!NEEDS", "failed": "FAILED", "blocked": "BLOCKED",
+TRIAGE_LABELS = {"needs_human": "NEEDS YOU", "failed": "FAILED", "blocked": "BLOCKED",
                  "stalled": "STALLED", "working": "WORKING", "done": "DONE"}
 MOBILE_MIN_W, MOBILE_MAX_W, MOBILE_DEFAULT_W = 280, 480, 400
 MOBILE_MARGIN, MOBILE_CELL_H, MOBILE_GAP = 12, 80, 8
@@ -410,8 +410,12 @@ def alt_json(snap=None):
                          + (f"; {c['bar']}" if c["bar"] else "")
                          + f" (lane {c['lane']}, {c['source']}"
                          + (", doc-only, not live" if c["doc_only"] else "") + ")")
-    lines.append("Legend: " + ", ".join(f"{g}={s}" for s, g in data["legend"].items())
-                 + ". Status is also written in words on every cell; color is never the only signal.")
+    _words = {"needs_human": "needs you", "failed": "failed",
+              "blocked": "blocked", "working": "working", "done": "done",
+              "stalled": "stale"}
+    lines.append("Legend: " + ", ".join(
+        f"{g} means {_words.get(s, s)}" for s, g in data["legend"].items())
+        + ". Status is also written in words on every cell; color is never the only signal.")
     data["alt_text"] = "\n".join(lines) + "\n"
     return data
 
@@ -637,7 +641,7 @@ def render(out_paths, mobile=None, width=None, reduced_motion=None, alt=None):
                 d.text((MOBILE_MARGIN, y + 2 + j * 18), line, font=font(MOBILE_FONTS["legend"], True), fill=INK)
         else:
             d.rectangle([0, 0, width, HEADER_H - 4], fill=header)
-            _labs = (("needs_human","!NEEDS"),("failed","FAILED"),("blocked","BLOCKED"),
+            _labs = (("needs_human","NEEDS YOU"),("failed","FAILED"),("blocked","BLOCKED"),
                      ("working","WORKING"),("done","DONE")) if width >= 720 else \
                     (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
             rollup = "  ".join(f"{lab}{counts.get(s,0)}" if len(lab)==1 else f"{lab} {counts.get(s,0)}"
