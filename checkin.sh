@@ -34,9 +34,10 @@ PY
   _note=$(tr '\0' '\n' < "$_tmp" | sed -n 4p)
   set -- "$_agent" "$_lane" "$_status" "$_note"
 fi
+[ "$3" = needs-human ] && set -- "$1" "$2" needs_human "$4"
 case "$3" in
   working|done|blocked|needs_human|failed) ;;
-  *) echo "bad status: $3" >&2; exit 2 ;;
+  *) echo "bad status: $3 (working|done|blocked|needs_human|failed)" >&2; exit 2 ;;
 esac
 # Each name individually: an empty agent with a non-empty lane (or
 # vice versa) must not slip through a concatenated check.
@@ -134,7 +135,7 @@ try:
             raise ValueError("bad ts")
         if type(seq) is not int or not 0 <= seq <= 2**53 - 1:
             raise ValueError("bad seq")
-        status = r["status"] if r["status"] in (
+        status = "needs_human" if r["status"] == "needs-human" else r["status"] if r["status"] in (
             "working", "done", "blocked", "needs_human", "failed") \
             else "unknown"
         return {"agent": r["agent"], "lane": r["lane"], "status": status,
@@ -177,6 +178,7 @@ except BaseException:
 for aside in asides:
     if os.path.exists(aside): os.remove(aside)
 PY
+if [ "$FLEET_DEFER_RENDER" = 1 ]; then echo "deferred $1/$2 $3"; exit 0; fi
 RUSTC=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")
 [ -x ./fleet-gif ] && [ ./fleet-gif -nt main.rs ] || "$RUSTC" -O -o fleet-gif main.rs
 if [ "$MICRO" = "1" ]; then python3 micro.py enc 0 "$3" "$2"; fi

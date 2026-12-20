@@ -10,6 +10,7 @@ UNPROVEN until the human protocol in docs/THREE-SECOND-TEST.md is run.
 import json, os, re, shutil, subprocess, tempfile, time
 from collections import Counter
 from PIL import Image
+os.environ["FLEET_VERBOSE"]="1"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOW = 1797523038

@@ -5,7 +5,7 @@ description: Fleet check-in via tiny GIF single-source-of-truth. Use when dispat
 
 # fleet-gif
 
-Tool: this repo (v0.2). Append-only `checkins.jsonl` is the single
+Tool: this repo (v0.3.1). Append-only `checkins.jsonl` is the single
 source of truth; `fleet.gif` is the glanceable view (triage header,
 urgency-sorted, shape-coded, 60-cell display cap at any fleet size).
 Commands (`commands.jsonl`) carry intent down. Spec:

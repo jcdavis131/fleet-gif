@@ -376,3 +376,13 @@ sheet): [docs/THREE-SECOND-TEST.md](docs/THREE-SECOND-TEST.md).
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## v0.3.1 dogfood fixes
+
+Measured on the real fleet (60 lanes): compaction check-in stdout
+1,504B -> one summary line (`FLEET_VERBOSE=1` restores legend);
+`needs-human` alias accepted everywhere (was rejected at
+escalation); `watch.sh --help` no longer builds; arch board no
+longer clobbers `fleet.gif`; `FLEET_DEFER_RENDER=1` batch-seeds N
+lanes with one render; `doctor.py` terse stale/exception list;
+webhook `--no-notes` for shared channels; `install.sh --quiet`.

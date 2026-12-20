@@ -10,6 +10,7 @@
 # every change unless --no-render is passed. Relative paths are
 # resolved from the caller's cwd, not this script's directory.
 set -e
+case " $* " in *" --help "*|*" -h "*) echo "usage: ./watch.sh [checkins.jsonl] [--once] [--no-render]  keys j/k/J/K t a c q (docs/WATCH.md)"; exit 0;; esac
 _dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 # First non-flag argument is the check-ins file; the rest are watch

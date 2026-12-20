@@ -70,7 +70,7 @@ pub fn validate_status(v: &str) -> Result<Status, String> {
         "working" => Ok(Status::Working),
         "done" => Ok(Status::Done),
         "blocked" => Ok(Status::Blocked),
-        "needs_human" => Ok(Status::NeedsHuman),
+        "needs_human" | "needs-human" => Ok(Status::NeedsHuman),
         "failed" => Ok(Status::Failed),
         _ => Err(format!(
             "bad status {:?}: working|done|blocked|needs_human|failed",

@@ -25,11 +25,12 @@
 # when strip(1) is available.
 set -eu
 
-DRY=0; FORCE=0; WITH_PILLOW=0; FLOCK_SHIM=auto
+DRY=0; QUIET=0; FORCE=0; WITH_PILLOW=0; FLOCK_SHIM=auto
 PREFIX=${FLEET_GIF_PREFIX:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1 ;;
+    --quiet) QUIET=1 ;;
     --force) FORCE=1 ;;
     --with-pillow) WITH_PILLOW=1 ;;
     --flock-shim) FLOCK_SHIM=yes ;;
@@ -53,7 +54,7 @@ fi
 [ -n "$PREFIX" ] || PREFIX=$SRC
 case "$PREFIX" in "") echo "error: --prefix must not be empty" >&2; exit 2 ;; esac
 
-say()  { printf '%s\n' "$*"; }
+say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
 plan() { if [ "$DRY" = 1 ]; then say "dry-run: would $*"; else say "$*"; fi; }
 warn() { say "warning: $*" >&2; }
 die()  { say "error: $*" >&2; exit 1; }
@@ -144,13 +145,13 @@ say "install prefix: $PREFIX$([ "$PREFIX" = "$SRC" ] && echo ' (in place)')"
 # packaging/homebrew/fleet-gif.rb (tests/test_integrations.py guards both).
 RUNTIME_FILES="main.rs checkin.sh update.sh install.sh command.py command.sh micro.py codec.py
 flowchart.py arch_fleet.py theme.py bench_tokens.py bench_stress.py
-sync.py watch.sh action.yml micro-dict.json
+sync.py watch.sh doctor.py action.yml micro-dict.json
 SKILL.md README.md LICENSE NOTICE"
 # Whole trees copied recursively (rust/target and __pycache__ excluded):
 # examples (themes/integrations/sync fixtures), docs, the integrations
 # package, and the Rust core source watch.sh builds from.
 RUNTIME_DIRS="examples docs integrations rust"
-EXEC_FILES="checkin.sh update.sh install.sh command.py command.sh micro.py codec.py flowchart.py arch_fleet.py bench_tokens.py bench_stress.py sync.py watch.sh"
+EXEC_FILES="checkin.sh update.sh install.sh command.py command.sh micro.py codec.py flowchart.py arch_fleet.py bench_tokens.py bench_stress.py sync.py watch.sh doctor.py"
 
 copy_if_changed() { # src dst
   refuse_symlink "$1"

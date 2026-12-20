@@ -156,7 +156,7 @@ def validate_spec(spec):
 STATUSES = {"working", "done", "blocked", "failed", "needs_human"}
 WIRE_STATUS = {"working": "working", "done": "done", "blocked": "blocked",
                "fail": "failed", "failed": "failed", "?": "needs_human",
-               "needs_human": "needs_human"}
+               "needs_human": "needs_human", "needs-human": "needs_human"}
 
 
 def font(size, bold=False):

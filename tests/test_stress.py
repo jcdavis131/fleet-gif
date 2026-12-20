@@ -20,6 +20,7 @@ asserts the documented "never dropped" contract strictly -- no
 known-defect downgrade; a lost row fails the suite.
 """
 import json, os, shutil, subprocess, sys, tempfile, time
+os.environ["FLEET_VERBOSE"]="1"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)

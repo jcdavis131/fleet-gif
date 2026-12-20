@@ -29,7 +29,7 @@ Payload text is budget-truncated: every text field stays under 3000
 characters (Slack block limit; Discord content/title/field limits are
 tighter and honoured too), dropping lanes into the "+N more" line
 rather than letting a long agent/lane/note overflow the platform.
-Notes are truncated, control characters stripped, and mention syntax neutralized
+WARNING: payload includes lane notes verbatim (truncated); use --no-notes for shared channels. Notes are truncated, control characters stripped, and mention syntax neutralized
 (Slack <!channel>/@here, Discord @everyone via allowed_mentions=[]), so a
 check-in note can never broadcast-ping a channel. The webhook URL is a
 secret: env-only, https + platform-host allowlist, never printed, never
@@ -104,11 +104,11 @@ def _truncate(text, limit):
     return text[:limit - 1].rstrip() + "…"
 
 
-def _summary_lines(triage, escape):
+def _summary_lines(triage, escape, notes=True):
     lines = []
     cells = triage.alertable_cells()
     for c in cells[:_MAX_LANES]:
-        note = _clean_note(c["note"])
+        note = _clean_note(c["note"]) if notes else ""
         line = "%s %s/%s" % (c["status"].upper().replace("_", "-"),
                              c["agent"], c["lane"])
         if note:
@@ -140,10 +140,10 @@ def _fit_lines(lines, total_cells, budget):
         shown -= 1
 
 
-def build_slack_payload(triage):
+def build_slack_payload(triage, notes=True):
     head = _truncate("fleet %s %s" % (triage.state, triage.label()), 150)
     words = _truncate(triage.words(), 500)
-    lines = _summary_lines(triage, _slack_escape)
+    lines = _summary_lines(triage, _slack_escape, notes)
     total = triage.alertable_total()
     prefix = head + " (" + words + ")"
     # Both the fallback text and the section block stay < 3000.
@@ -164,10 +164,10 @@ def build_slack_payload(triage):
     }
 
 
-def build_discord_payload(triage):
+def build_discord_payload(triage, notes=True):
     head = _truncate("fleet %s %s" % (triage.state, triage.label()), 256)
     words = _truncate(triage.words(), 1024)
-    lines = _summary_lines(triage, _discord_escape)
+    lines = _summary_lines(triage, _discord_escape, notes)
     total = triage.alertable_total()
     body = _fit_lines(lines, total, _MAX_TEXT) if lines else ""
     return {
@@ -374,7 +374,7 @@ def send_payload(platform, url, payload, transport=None, timeout=10):
 # ---------------------------------------------------------------------- run
 
 def run(platform, checkins, state_path, send=False, url=None,
-        transport=None, now=None):
+        transport=None, now=None, notes=True):
     """One dedupe cycle -> result dict (never contains the webhook URL).
 
     Dry-run (send=False) reports ``would-send`` with the payload and
@@ -390,12 +390,12 @@ def run(platform, checkins, state_path, send=False, url=None,
     if send:
         with _state_lock(state_path):
             return _run_cycle(platform, checkins, state_path, True,
-                              url, transport, now)
+                              url, transport, now, notes)
     return _run_cycle(platform, checkins, state_path, False,
-                      url, transport, now)
+                      url, transport, now, notes)
 
 
-def _run_cycle(platform, checkins, state_path, send, url, transport, now):
+def _run_cycle(platform, checkins, state_path, send, url, transport, now, notes):
     triage = read_checkins(checkins, now=now)
     previous = load_state(state_path)
     action, signature = decide(triage, previous)
@@ -410,7 +410,7 @@ def _run_cycle(platform, checkins, state_path, send, url, transport, now):
     if action == "no-change":
         result["action"] = "no-change"
         return result
-    payload = BUILDERS[platform](triage)
+    payload = BUILDERS[platform](triage, notes=notes)
     if not send:
         result["action"] = "would-send"
         result["payload"] = payload
@@ -435,6 +435,8 @@ def main(argv=None):
                          "lanes/status only, no notes)")
     ap.add_argument("--send", action="store_true",
                     help="actually POST (default: dry-run, state untouched)")
+    ap.add_argument("--no-notes", action="store_true",
+                    help="omit lane notes from payload (shared channels)")
     ap.add_argument("--now", type=int, default=None,
                     help="epoch seconds for stale/state math (default: now)")
     args = ap.parse_args(argv)
@@ -442,7 +444,7 @@ def main(argv=None):
     url = os.environ.get(ENV_VARS[args.platform]) if args.send else None
     try:
         result = run(args.platform, args.checkins, state,
-                     send=args.send, url=url, now=args.now)
+                     send=args.send, url=url, now=args.now, notes=not args.no_notes)
     except FileNotFoundError:
         print("webhook: cannot read %s" % args.checkins, file=sys.stderr)
         return 2

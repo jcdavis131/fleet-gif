@@ -17,4 +17,5 @@ python3 tests/test_install.py
 python3 tests/test_sync.py
 python3 tests/test_integrations.py
 python3 tests/test_stress.py
+python3 tests/test_dogfood.py
 echo "ALL PASS"

@@ -2,6 +2,7 @@
 """Hermetic grid GIF test: synthetic check-ins, scratch dir, no real state.
 Builds main.rs with rustc if FLEET_GIF_BIN unset. Requires Pillow."""
 import json, os, shutil, subprocess, tempfile
+os.environ["FLEET_VERBOSE"]="1"  # legend assertions
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

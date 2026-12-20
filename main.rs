@@ -577,7 +577,7 @@ fn load_cells_err(in_path:&str)->(Vec<Checkin>,usize){
         if line.trim().is_empty(){continue;}
         if line.len()>8192||!line.trim_end().ends_with('}'){errors+=1;continue;} // torn append quarantined as error row
         let c=Checkin{agent:field(line,"agent"),lane:field(line,"lane"),
-            status:field(line,"status"),note:field(line,"note"),
+            status:{let s=field(line,"status");if s=="needs-human"{"needs_human".into()}else{s}},note:field(line,"note"),
             ts:field(line,"ts").parse().unwrap_or(0),
             seq:field(line,"seq").parse().unwrap_or(0)};
         let valid_id=|v:&str|!v.is_empty()&&v.len()<=128
@@ -695,7 +695,6 @@ fn main(){
         let lane=args.get(5).map(|s|s.as_str()).unwrap_or("");
         let now=now_arg(args.get(6));
         if append_mode(in_path,gif_path,agent,lane,now,&theme){return;}
-        eprintln!("append: full render (compaction)");
         // fall through to full render below with shifted args
         full_render(in_path,gif_path,now,&theme);
         return;
@@ -756,5 +755,5 @@ fn full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
     println!("cells={} display={} {}x{} frames=4 bytes={} red={} amber={} errors={} as_of={} triage=!{} F{} B{} W{} D{} S{}",
         cells.len(),disp.len(),width,height,gif.len(),any_red,any_amber,errors,now,
         k.needs,k.failed,k.blocked,k.working,k.done,k.stale);
-    for d in &disp{println!("{}/{} {} age={}s x{} {}",d.c.agent,d.c.lane,d.c.status,now-d.c.ts,d.count,d.c.note);}
+    if std::env::var("FLEET_VERBOSE").is_ok(){for d in &disp{println!("{}/{} {} age={}s x{} {}",d.c.agent,d.c.lane,d.c.status,now-d.c.ts,d.count,d.c.note);}}
 }

@@ -99,7 +99,7 @@ CELL_W, CELL_H, GAP, LABEL_W = _l["cell_w"], _l["cell_h"] + 4, _l["gap"], _l["la
 HEADER_H = _l["header_h"] + 2 if THEME["header"].get("show", True) else 4
 WIRE_STATUS = {"working": "working", "done": "done", "blocked": "blocked",
                "fail": "failed", "failed": "failed", "?": "needs_human",
-               "needs_human": "needs_human"}
+               "needs_human": "needs_human", "needs-human": "needs_human"}
 
 
 def font(size, bold=False):
@@ -759,8 +759,7 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "render"
     kw, out, rest = _pop_flags(sys.argv[2:])
     if cmd == "render":
-        outs = [out] if out else [os.path.join(HERE, "fleet.gif"),
-                                  os.path.join(HERE, "arch-fleet.gif")]
+        outs = [out] if out else [os.path.join(HERE, "arch-fleet.gif")]
         w, h, counts = render(outs, **kw)
         sizes = {os.path.basename(o): os.path.getsize(o) for o in outs}
         frames = Image.open(outs[0]).n_frames if outs[0].lower().endswith(".gif") else 1

@@ -28,7 +28,7 @@ impl Status {
             "working" => Status::Working,
             "done" => Status::Done,
             "blocked" => Status::Blocked,
-            "needs_human" => Status::NeedsHuman,
+            "needs_human" | "needs-human" => Status::NeedsHuman,
             "failed" => Status::Failed,
             _ => Status::Unknown,
         }
