@@ -8,10 +8,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Pillow (flowchart/grid tests)
-        run: pip install pillow
+      - name: Install Pillow (pinned spec, same as install.sh)
+        run: pip install 'Pillow>=10.1,<12'
       - name: Build grid renderer (zero crates)
         run: rustc -O -o fleet-gif main.rs
+      - name: Rust core (zero deps)
+        run: cargo test --manifest-path rust/Cargo.toml
       - name: Tests (hermetic, synthetic state)
         run: FLEET_GIF_BIN=$PWD/fleet-gif ./tests/run_all.sh
       - name: Demo assets regenerate from synthetic examples
@@ -19,3 +21,34 @@ jobs:
           ./fleet-gif examples/checkins.jsonl /tmp/demo.gif 1797523500
           python3 flowchart.py render examples/flowchart.spec.json /tmp/board.gif
           python3 flowchart.py update examples/flowchart.spec.json /tmp/board.gif "cur done 87"
+  macos:
+    # macOS has no system flock and no DejaVu in the font search paths:
+    # this job proves the flock shim routing (checkin + update.sh) and
+    # the sized Pillow font fallback on a real Mac runner.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Pillow (pinned spec, same as install.sh)
+        run: pip install 'Pillow>=10.1,<12'
+      - name: No system flock on macOS (shim must carry locking)
+        run: |
+          if command -v flock; then echo "unexpected system flock"; exit 1; fi
+          echo "confirmed: no system flock"
+      - name: Install to a quoted prefix with flock shim
+        run: |
+          PREFIX="$RUNNER_TEMP/fleet prefix's"
+          ./install.sh --prefix "$PREFIX" --flock-shim
+          "$PREFIX/bin/fleet-checkin" ci-agent ingest working "macos shim checkin"
+          test "$(head -c 6 "$PREFIX/fleet.gif")" = "GIF89a"
+          cd "$PREFIX" && ./update.sh
+          test "$(head -c 6 fleet.gif)" = "GIF89a"
+      - name: Mobile/a11y + install tests on macOS
+        run: |
+          python3 tests/test_mobile_a11y.py
+          python3 tests/test_install.py
+          python3 flowchart.py render examples/flowchart.spec.json /tmp/board.gif --mobile --reduced-motion --alt
+          test -f /tmp/board.gif.alt.txt

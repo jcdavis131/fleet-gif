@@ -22,3 +22,9 @@ tmp*/
 
 !examples/micro-lanes.json
 !examples/checkins.jsonl
+
+!assets/flowchart.gif
+!assets/demo.gif
+
+# Rust core build output
+rust/target/

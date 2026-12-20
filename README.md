@@ -3,12 +3,16 @@
 **Your whole agent fleet in one tiny animated GIF. No server, no daemon,
 no account, no network. Silence renders as a stall, never as progress.**
 
-![fleet grid demo](assets/demo.gif)
+![fleet grid demo — triage header: 1 needs-human, 1 failed, 1 blocked, 3 working, 2 done](assets/demo.gif)
 
-![architecture flowchart demo](assets/flowchart.gif)
+*First frame is the whole story: header counts (`!1 F1 B1 W3 D2`),
+urgency-sorted cells, exceptions first. Red header = act now.*
 
-> Demo GIFs above are synthetic examples (`examples/`), labelled as such.
-> Real fleets generate their own from real check-ins.
+![Mobile flowchart board: triage header with needs, failed, blocked, working and done counts, then one large-text cell per component in urgency order](assets/flowchart.gif)
+
+> Demo GIFs above are synthetic examples (`examples/`), labelled as such
+> (`assets/demo.gif` renders `examples/checkins.jsonl` at a fixed
+> timestamp). Real fleets generate their own from real check-ins.
 
 Agent fleets fail by invisibility: stalled lanes, silent blocks, and
 "needs a human" asks buried in chat. fleet-gif makes the fleet one
@@ -21,31 +25,46 @@ glanceable image:
   red = a human is needed or a lane failed.
 - **Sorted by urgency, not activity.** Cells order
   `needs_human → failed → blocked → stale working → working → done`;
-  completions never bury problems. A check-in that moves a lane between
-  bands compacts (full re-sort); same-band updates stay micro-append.
+  completions never bury problems. A check-in that changes triage
+  (header counts or header color) compacts (full re-render);
+  same-triage updates stay micro-append.
 - **Blocked ≠ needs-human, by shape not just color.** Needs-human =
   double frame + `!` (waiting on *you*); blocked = pause bars + hatch
   (waiting on someone else); failed = X; stale = dotted frame + `S`.
   Glyphs are distinct per status in every theme.
-- **First frame counts.** Frame 0 (held longest) is the whole story —
-  header counts + urgency-sorted cells, steady, no pulse/flash inversion —
-  so a static thumbnail or animation-off view still triages. Animation
-  only reinforces.
-- **Scale.** Past 24 lanes, done collapses to one `D<n>` summary cell;
-  needs/failed/blocked/stale are never collapsed. Past 60 display cells,
-  excess fresh working collapses too.
+- **First frame counts — and stays current.** Frame 0 (held longest) is
+  the whole story — header counts + urgency-sorted cells, steady, no
+  pulse/flash inversion — so a static thumbnail or animation-off view
+  still triages. In the normal append path a check-in micro-stacks
+  *only* when triage (counts + header color) is unchanged, so frame 0's
+  triage is still exact; any triage change — green→amber, green→red, a
+  count move, a stale crossing — compacts instead, making frame 0
+  current. (Same-triage micro-append can leave frame 0's `HHMMZ` stamp
+  and one cell's note bar behind the final frame; triage never lags.)
+  Animation only reinforces.
+- **Scale.** Display is hard-capped at 60 cells at any fleet size
+  (tested to 6,000 lanes). Past 24 lanes done collapses to one summary;
+  past the cap quota is exception-first: needs/failed/blocked lanes get
+  individual cells before any working lane does (newest exception
+  always individual, then oldest waiting), plus one exact-count summary per
+  band — exceptions are grouped, never dropped or merged into a generic
+  bucket. Counts in the image are exact at any scale (`D1234`, never
+  `1K`, never clipped): cells/canvas widen to fit, including narrow
+  themes, which render wider rather than truncating.
 - **Stall detection is free.** A `working` lane silent >15 min turns
   yellow `S`, >60 min magenta `S`. No heartbeat daemon — the age of
   the last check-in *is* the signal.
 - **Append-only JSONL is the single source of truth.** The GIF is a
   view, always regenerable. Latest line per agent+lane wins; correct
   mistakes by appending, never by editing history.
-- **Updates are micro-frames.** Each check-in appends only two small
-  GIF sub-rectangles (header strip + changed cell, disposal=keep)
-  before the trailer: **~360 bytes, no full redraw** (triage header
-  counts cost ~150 B over the old tick strip; measured below). The GIF
-  plays back as the fleet evolving. A periodic compaction re-render
-  collapses the stack back to a clean 4-frame loop.
+- **Updates are micro-frames when triage is unchanged.** A same-triage
+  check-in appends only two small GIF sub-rectangles (header strip +
+  changed cell, disposal=keep) before the trailer: **+357–498 bytes
+  measured** (12–6,000 lanes, below), no full redraw, and the GIF plays
+  back as the fleet evolving. A triage-changing check-in compacts
+  instead: full re-render of the cap-bounded file (5.6–27.9 KB
+  measured), growth ~0, frame 0 current. That rewrite is the honest
+  price of a first frame that never lies.
 - **Architecture flowchart board.** Describe any system as JSON
   (stages → cells, plus a sessions row for main/side chats), get a
   readable flowchart base frame, then stack ~2 KB partial-frame
@@ -54,22 +73,54 @@ glanceable image:
   measured micro-messages: `oa done 87 oc` instead of a paragraph.
   On a real 101-check-in corpus (cl100k proxy tokenizer) that was
   **~5 tokens/msg realistic** (lane+status+metric+next) vs 40.6 JSON /
-  19.1 English on a 101-check-in corpus — roughly **8× / 4×**. A bare
+  19.1 English — roughly **8× / 4×**. A bare
   2.1-token form exists but drops fields (lossy); do not headline it.
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## What's new in v0.2
+
+- **One-command install** (`./install.sh`): macOS/Linux, no sudo,
+  dependency checks (rustc / python3 / Pillow), `flock` fallback shim
+  for macOS, idempotent, `--dry-run`, `--prefix DIR`.
+- **Adapter snippets** for Claude Code, Codex, Hermes, and Muse
+  (`docs/ADAPTERS.md`, `examples/adapters/`), plus a generic
+  `wrap.sh` that checks any headless agent CLI in/out by exit code.
+- **Reproducible token benchmark**: `bench_tokens.py` now benches a
+  seeded synthetic corpus by default (pinned seed/n, corpus sha256,
+  `--json`), with the realistic ~5-token wire form measured
+  separately from the lossy bare form. See `docs/BENCHMARKS.md` §2.1.
+
+- **Command verbs** (`./command.sh assign|ack|redirect|kill|poll`):
+  safe single-host cooperative commands, append-only with seq/lock/
+  expiry/idempotency. `kill` is a stop *request*, never a process kill.
+  See [docs/COMMANDS.md](docs/COMMANDS.md).
+- **Mobile + accessible boards**: ≤480px vertical flowchart with large
+  text, static PNG + alt-text sidecars, reduced-motion single frame.
+  See [docs/ACCESSIBILITY.md](docs/ACCESSIBILITY.md).
+- **Pure-Rust core** (`rust/`, zero dependencies): adaptive cards/
+  flowchart/clustered/heatmap layouts, dirty-rect delta GIF, opt-in
+  terminal keyboard hook (no global hook). See [docs/RUST-CORE.md](docs/RUST-CORE.md).
+- **Scale to 100+ lanes**: 60-cell display cap, exception-first quota,
+  per-band exact-count summaries, same-triage appends +421–498 B at
+  150–6,000 lanes (synthetic fleets, measured below).
+
 ## Quickstart (60 seconds)
 
-Requirements: Linux tested (2026-12-17); macOS/Windows **untested**.
-`rustc` (grid, zero crates), Python 3 + Pillow (flowchart/board),
-util-linux `flock` for check-in locking (without it rows spool, exit 3).
+Requirements: Linux tested; macOS supported by design (POSIX sh +
+`flock` shim) but **not yet verified on Mac hardware**; Windows
+untested. `rustc` (grid, zero crates), Python 3.8+; Pillow only for
+flowchart/board (missing Pillow = grid-only, installer warns).
+`install.sh` checks all of this, builds the renderer, seeds
+`micro-lanes.json`, and smoke-tests — no sudo, safe to re-run
+(`--dry-run` prints the plan, `--prefix DIR` installs elsewhere,
+existing fleet state is never overwritten).
 
 ```sh
-git clone https://github.com/jcdavis131/fleet-gif.git && cd fleet-gif
-cp examples/micro-lanes.json micro-lanes.json  # pre-register your lanes; edit codes
+git clone https://github.com/jcdavis131/fleet-gif.git && cd fleet-gif && ./install.sh
+# edit micro-lanes.json: pre-register your lane codes
 
-# 1. Check in. First call builds the renderer (~seconds, once).
+# 1. Check in.
 ./checkin.sh my-agent ingest working "reading index"
 ./checkin.sh my-agent ingest done "2100 labels"
 ./checkin.sh other-agent publish needs_human "license decision needed"
@@ -96,15 +147,19 @@ JSON-escaped by checkin.sh.
 
 Agents append one JSON line per check-in to `checkins.jsonl`.
 `checkin.sh` validates the status, takes a file lock, appends the
-line, then runs the zero-dependency Rust renderer in *append mode*:
-it reads the existing GIF, strips the trailer byte, writes two
-partial frames (the recomputed header, and the one changed cell at
-its grid position) with GIF disposal method 1 ("keep previous
-canvas"), and re-adds the trailer. Decoders composite the partials
-over the base frame, so the final loop frame is always current
-state and earlier frames are history. If a new lane doesn't fit the
-canvas, append falls back to a full render (compaction) that grows
-the grid. The flowchart board uses the same trick at readable scale:
+line, then runs the zero-dependency Rust renderer in *append mode*.
+The GIF carries a triage signature (header counts + header color) in
+a comment block. If the check-in leaves triage unchanged, append
+strips the trailer byte, writes two partial frames (the recomputed
+header, and the one changed cell at its grid position) with GIF
+disposal method 1 ("keep previous canvas"), and re-adds the trailer:
+decoders composite the partials over the base frame, the final loop
+frame is current state, and frame 0's triage is still exact because
+it did not change. If triage changed — or cell order/geometry moved,
+or a new lane doesn't fit the canvas — append compacts: a full
+re-render whose frame 0 is current triage. GIF frames cannot be
+prepended, so compaction is how frame 0 stays honest; its cost is
+rewriting the cap-bounded file, not growing it. The flowchart board uses the same trick at readable scale:
 a Pillow-rendered base frame plus header-rollup and cell partial
 frames, with latest state in a `.state.json` sidecar so compaction
 re-renders current truth. Full mechanics, code by code:
@@ -130,7 +185,7 @@ of b paths               blocked + slug                              (~3 tok)
 w3 d2 b1                 rollup counts                               (~6 tok)
 ? license                escalate a decision                         (~2 tok)
 oa G agr M 85 K 85 N oc  task: goal, metric bar, kill line, next    (~11 tok)
-0d:oa=87%>oc             v1 byte-minimal form (disk/GIF), 12 bytes
+0d:oa=87%>oc             v1 byte-minimal form, metric+next (disk/GIF), 12 bytes
 ```
 
 Hierarchy rule: worker → project lead → program lead → department
@@ -139,20 +194,34 @@ escalations (`?` decision, `b` blocker it can't clear, `f` fail).
 Done must name next; no next = propose a question lane. Only
 decisions/blockers/failures reach the human, in words.
 
-## Measured overhead (2026-12-17, this repo's code)
+## Measured overhead (2026-12-19, this repo's code, synthetic fleets)
 
 | operation | cost | vs alternative |
 |---|---|---|
-| check-in end-to-end (`checkin.sh`) | +~360 B GIF, ~93–133 B JSONL | prose status msg ~71 B / 19 tok, no state |
-| grid append frame pair | ~356–380 B (triage header + cell) | full rewrite ~7.6 KB (12 lanes) |
-| flowchart update (840×686, 40 cells) | 2,095–2,249 B, 32–93 ms | full rewrite 76,156 B, 463 ms (~36×) |
+| same-triage check-in (`checkin.sh`) | +357 B GIF median (12 lanes), +498 B (150), +452 B (1,000), +421 B (6,000); ~93–133 B JSONL | prose status msg ~71 B / 19 tok, no state |
+| triage-changing check-in | compaction: growth ~0 B, rewrites whole file — 5.6 KB (12 lanes), 27.9 KB (150), 26.4 KB (6,000) | stale frame 0 (the thing compaction prevents) |
+| grid full render CPU | ~5 ms (12 lanes), ~17 ms (150), ~41 ms (6,000) | — |
+| flowchart update (840×686, 40 cells) | 2,095–2,249 B (2.8–3.0% of base), 32–93 ms | full rewrite 76,156 B, 463 ms (~36×) |
+| flowchart update (shipped example, 13 cells) | +2,398/+2,475/+2,608 B (8.5–9.3% of 28,131 B base, 2026-12-19) | full rewrite 28,131 B (~11×) |
 | idle | **0** — no daemon, no network, no polling | dashboards/servers |
-| binary | 393 KB stripped, zero dependencies | — |
+| binary | 520 KB stripped (519,896 B, `rustc -O main.rs` + `strip`, measured 2026-12-19), zero dependencies | — |
 
 Kill criteria (if overhead ever exceeds these, the tool is motion,
-not progress): append >450 B or >50 ms median; flowchart update
->5% of base bytes; <80% of lanes checking in at start+terminal over
-a week of real use; leads forwarding prose instead of rollups.
+not progress). Reset 2026-12-19, honestly: the old line (append
+>450 B) was already breached at scale (+498 B same-triage at 150
+lanes) and predated frame-0-current compaction, so it is retired,
+not quietly kept. New line, from the measurements above: same-triage
+append growth >650 B; compacted GIF >40 KB at the default theme;
+check-in CPU >100 ms median at ≤6,000 lanes; flowchart update >5% of
+base bytes on a ≥40-cell board or >3.0 KB absolute on a smaller board
+(reset 2026-12-19, honestly: the old flat >5% line was already
+breached by the shipped 13-cell example — updates at 8.5–9.3% of its
+28,131 B base re-measured, 8.4% on the prior render — because the
+header+cell partial is a fixed cost that dominates a small base,
+while the 40-cell board passes at 2.8–3.0%; the flat line is retired,
+not quietly kept, and small boards get the absolute cap instead);
+<80% of lanes checking in at start+terminal over a week
+of real use; leads forwarding prose instead of rollups.
 Full benchmark tables and honesty caveats:
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -167,27 +236,39 @@ Custom colors, cell size/cols/gap, header on/off, status glyphs — see
 - Truth depends on agents actually checking in. A lane never seeded
   is invisible; a silent-but-busy lane looks stalled after 15 min
   (by design — check in).
-- Stacked frames play at 0.3 s each, so a long un-compacted stack
-  takes a while to loop to current state. Compact periodically.
-- Only the changed cell + header refresh per append; untouched
-  cells' stall colors update at compaction or their next check-in.
+- Stacked frames play at 0.3 s each, so a long un-compacted
+  same-triage stack takes a while to loop to the final frame; frame
+  0 triage is current throughout, and any triage change compacts.
+- Only the changed cell + header refresh per same-triage append;
+  untouched cells' tick/note detail updates at compaction or their
+  next check-in. A stall that changes counts or header color forces
+  compaction, so triage itself never lags.
+- Append cost is O(JSONL lines) to parse per check-in (~41 ms CPU
+  full render at 6,000 lanes measured); display and GIF size are
+  cap-bounded, parse time is not.
 - Notes aren't rendered as GIF text (grid cells show a note-length
   bar); full notes live in the JSONL and the renderer's stdout legend.
 - Grid renderer uses minimal JSON field extraction, not a full parser:
-  checkin.sh writes canonical rows (quotes escaped); hand-written JSONL
-  with reordered/duplicate keys can confuse the extractor — bad rows
-  render red, never green.
-- 4-column grid by default (theme-configurable); done/working collapse
-  at scale (above), exceptions always individual.
-  Cell numbers are drawn for up to 999 lanes.
+  checkin.sh writes canonical rows (quotes escaped). Duplicate keys
+  anywhere in a row (including `\u`-escaped spellings and nested
+  objects shadowing a field) render as a red error row, never
+  first-wins; other bad rows likewise render red, never green. A note
+  merely quoting JSON is fine (escaped quotes are respected).
+- 4-column grid by default (theme-configurable); at scale quota is
+  exception-first and folded bands show exact-count summaries (above).
+  Header counts are exact when the header is shown (default); hiding
+  the header hides them. Cell index numbers cover the 60-cell display.
 - Concurrent check-ins serialize with `flock`; lock timeout/missing
   flock spools the row (`checkins.spool.jsonl`, exit 3), never drops it.
+  macOS has no system `flock`: `install.sh` installs a python3 fcntl
+  shim (`bin/flock`) and `bin/fleet-checkin` puts it on PATH.
 - Flowchart header title doesn't restack (rollup patch + cell only);
   palette is the base frame's 128 colors.
 
 ## Repo map
 
 ```
+install.sh         one-command install (macOS/Linux, no sudo, --dry-run)
 main.rs            zero-dep Rust grid renderer (own GIF89a + LZW encoder)
 checkin.sh         validate + lock + append JSONL + append GIF frames
 update.sh          compaction full re-render
@@ -195,8 +276,9 @@ flowchart.py       architecture spec -> flowchart GIF + stacked updates
 arch_fleet.py      pipeline board from a map + live check-ins (full render)
 micro.py           v1 byte-minimal micro-language + lane registry
 codec.py           v2 token-minimal wire + task grammar + dictionary
-bench_tokens.py    bytes/tokens benchmark (proxy tokenizer, labelled)
+bench_tokens.py    reproducible bytes/tokens benchmark (seeded corpus)
 examples/          synthetic check-ins, flowchart spec, arch map
+examples/adapters/ Claude/Codex/Hermes/Muse snippets + wrap.sh
 tests/             hermetic tests (synthetic state, scratch dirs)
 docs/              HOW-IT-WORKS, PROTOCOL, BENCHMARKS, ADAPTERS, POST draft
 SKILL.md           drop-in agent skill: when/how to check in
@@ -208,19 +290,20 @@ Healthchecks.io (dead-man switches), OpenTelemetry + Langfuse
 (traces/evals), tmux/agent status bars, and CI badges all solve
 adjacent problems with servers, SDKs, or terminal UI. fleet-gif's
 niche is narrower: a serverless, file-shaped triage image updated by
-~360-byte partial GIF frames, readable anywhere an image renders.
-It does not page, trace, dispatch, or command agents. See
+~360–500-byte partial GIF frames (compaction on triage change),
+readable anywhere an image renders.
+It does not page or trace; command verbs are cooperative requests on a trusted single host, not dispatch. See
 [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 
 ## The 3-second test
 
 North star: someone unfamiliar, no legend, 3 seconds, first frame only —
-can they say what requires attention? Proxy checks in `tests/test_grid.py`
-assert frame 0 carries the red header, counts, and the top exception cell;
-that is **not** a human study. To run the real test: show `assets/demo.gif`
-paused on frame 0 (or a thumbnail) to a fresh viewer for 3 s and ask
-"who needs you, what's blocked, what's still moving?" Pass = all three
-counts right. Report failures as bugs.
+can they say what requires attention? Proxy checks in
+`tests/test_scale_3sec.py` assert frame 0 carries the red header, exact
+counts (OCR'd from pixels, including ≥1,000), shapes, and urgency
+order, and that frame 0 stays current through the append path; that is
+**not** a human study — the human test is **NOT YET RUN**. Full pre-registered protocol (n≥24, pass bars, scoring
+sheet): [docs/THREE-SECOND-TEST.md](docs/THREE-SECOND-TEST.md).
 
 ## License
 

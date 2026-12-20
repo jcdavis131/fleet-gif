@@ -15,6 +15,14 @@ Usage:
   python3 arch_fleet.py update "ov fail 79 ca"     # micro-wire update: append check-in, re-render
   python3 arch_fleet.py update "te working 500" --dry-run
   python3 arch_fleet.py legend                     # text legend / rollup
+  python3 arch_fleet.py render --mobile [--width 400] [--reduced-motion] [--alt] [--out board.gif]
+  python3 arch_fleet.py export [--mobile] [--out board.png]  # static PNG + .alt.txt/.alt.json
+  python3 arch_fleet.py alt                        # print alt text (triage first)
+Mobile = vertical, <=480px, large text, full-word triage header. Reduced
+motion = one steady frame (no working pulse, no needs_human flash).
+Env: FLEET_MOBILE=1, FLEET_REDUCED_MOTION=1, FLEET_ALT=1 (explicit flags
+beat env). Alt sidecars: <out>.alt.txt/.alt.json (board.gif.alt.txt,
+so board.gif/board.png never collide). See docs/ACCESSIBILITY.md.
 
 Micro wire (v2, codec.py grammar): <wire> <status> [metric] [next-wire]
   status: working|done|blocked|fail|?   (fail -> failed, ? -> needs_human)
@@ -22,26 +30,65 @@ Example: ov fail 79 ca   = spec-v3 gate failed at 79, next is cascade.
 """
 import fcntl, json, os, re, sys, time
 from PIL import Image, ImageDraw, ImageFont
+from PIL.PngImagePlugin import PngInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-try:
-    MAP = json.load(open(os.environ.get("FLEET_ARCH_MAP",
-                         os.path.join(HERE, "examples", "arch-map.json"))))
-    _wires = [c["wire"] for st in MAP["stages"] for c in st["cells"]]
-    _lanes = [c["lane"] for st in MAP["stages"] for c in st["cells"]]
-    assert MAP["stages"] and len(_wires) == len(set(_wires)), "duplicate/empty wires"
-    assert len(_lanes) == len(set(_lanes)), "duplicate lanes (collision)"
-    for st in MAP["stages"]:
-        assert st["stage"] and st["cells"]
+def _clean_text(value, limit=500):
+    """Single-line display text: no newline/control/bidi injection into alt
+    text, PNG Description, GIF comments, or the drawn board."""
+    text = str(value)
+    text = "".join(ch if ch.isprintable() and ch not in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff" else " " for ch in text)
+    text = " ".join(text.split())
+    text = text.replace("<", "(").replace(">", ")").replace('"', "'")
+    return text[:limit].rstrip()
+
+
+def _validate_map(m):
+    """Explicit shape checks (not assert: -O must not disable them).
+    Any bad cell raises; the caller renders a red FAIL-VISIBLE board."""
+    if not isinstance(m, dict) or not isinstance(m.get("stages"), list) or not m["stages"]:
+        raise ValueError("map has no stages")
+    if "title" in m and not isinstance(m["title"], str):
+        raise ValueError("map title not a string")
+    wires, lanes = set(), set()
+    for st in m["stages"]:
+        if not isinstance(st, dict) or not isinstance(st.get("stage"), str) \
+                or not st["stage"].strip() or not isinstance(st.get("cells"), list) \
+                or not st["cells"]:
+            raise ValueError(f"bad stage {st!r}")
         for c in st["cells"]:
-            assert c["component"] and c["metric"] is not None and c["bar"] is not None
-            assert c["status"] in ("working","done","blocked","needs_human","failed","stalled"), c
+            if not isinstance(c, dict):
+                raise ValueError(f"bad cell (not an object): {c!r}")
+            for k in ("wire", "lane", "component", "status"):
+                if not c.get(k) or not isinstance(c[k], str):
+                    raise ValueError(f"cell missing/not-string {k}: {c!r}")
+            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,64}", c["wire"]):
+                raise ValueError(f"bad wire {c['wire']!r}")
+            if c["wire"] in wires:
+                raise ValueError(f"duplicate wire {c['wire']!r}")
+            if c["lane"] in lanes:
+                raise ValueError(f"duplicate lane {c['lane']!r} (collision)")
+            wires.add(c["wire"]); lanes.add(c["lane"])
+            for k in ("metric", "bar"):
+                v = c.get(k)
+                if v is not None and not (isinstance(v, (str, int, float))
+                                          and not isinstance(v, bool)):
+                    raise ValueError(f"cell {k} not text/number: {c!r}")
+            if c["status"] not in ("working", "done", "blocked",
+                                   "needs_human", "failed", "stalled"):
+                raise ValueError(f"unknown status {c['status']!r}")
+    return m
+
+
+try:
+    MAP = _validate_map(json.load(open(os.environ.get(
+        "FLEET_ARCH_MAP", os.path.join(HERE, "examples", "arch-map.json")))))
     MAP_ERROR = 0
 except Exception as e:
     MAP_ERROR = 1
     MAP = {"title": "ERROR - BAD MAP", "stages": [{"stage": "ERROR", "cells": [
         {"wire": "err", "lane": "error", "component": "FAIL-VISIBLE",
-         "metric": str(e)[:24], "bar": "fix arch map", "status": "failed"}]}]}
+         "metric": _clean_text(e, 60), "bar": "fix arch map", "status": "failed"}]}]}
 CHECKINS = os.environ.get("FLEET_CHECKINS", os.path.join(HERE, "checkins.jsonl"))
 
 import theme as _theme
@@ -62,13 +109,17 @@ def font(size, bold=False):
         path = os.path.join(base, name)
         if os.path.exists(path):
             return ImageFont.truetype(path, size)
-    return ImageFont.load_default()
+    try:  # Pillow >= 10.1: sized fallback (macOS has no DejaVu in these paths)
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 ERRORS = 0
 STALE = 0
+LAST_TS = 0
 def latest_checkins(now=None):
-    global ERRORS, STALE; ERRORS = MAP_ERROR; STALE = 0
+    global ERRORS, STALE, LAST_TS; ERRORS = MAP_ERROR; STALE = 0; LAST_TS = 0
     now = int(time.time()) if now is None else now
     latest = {}
     if not os.path.exists(CHECKINS):
@@ -84,7 +135,8 @@ def latest_checkins(now=None):
         seen += 1
         try:
             r = json.loads(line)
-            assert isinstance(r, dict) and r["lane"] and r["agent"]
+            assert isinstance(r, dict) and isinstance(r["lane"], str) and r["lane"] \
+                and isinstance(r["agent"], str) and r["agent"]
             assert r["status"] in ("working","done","blocked","needs_human","failed")
             assert int(r["ts"]) > 0 and int(r["ts"]) <= now + 300, "future ts"
             r.setdefault("seq", 0); assert int(r["seq"]) >= 0
@@ -96,9 +148,11 @@ def latest_checkins(now=None):
             if old is None or int(r["seq"]) > int(old.get("seq",0)) or \
                (int(r["seq"]) == int(old.get("seq",0)) and int(r["ts"]) >= int(old["ts"])):
                 latest[r["lane"]] = r
+    if latest:
+        LAST_TS = max(int(r["ts"]) for r in latest.values())
     if seen == 0 or not latest:
         ERRORS += 1  # empty SSOT never renders doc statuses green
-    elif now - max(int(r["ts"]) for r in latest.values()) > 3600:
+    elif now - LAST_TS > 3600:
         STALE = 1; ERRORS += 1
     return latest
 
@@ -123,79 +177,486 @@ def resolved_cells():
     return stages, counts
 
 
-def render(out_paths):
+# --- mobile + accessibility (mirrors flowchart.py; kept local so this file
+# stays standalone when copied without flowchart.py) -------------------------
+TRIAGE_ORDER = ("needs_human", "failed", "blocked", "stalled", "working", "done")
+TRIAGE_LABELS = {"needs_human": "!NEEDS", "failed": "FAILED", "blocked": "BLOCKED",
+                 "stalled": "STALLED", "working": "WORKING", "done": "DONE"}
+MOBILE_MIN_W, MOBILE_MAX_W, MOBILE_DEFAULT_W = 280, 480, 400
+MOBILE_MARGIN, MOBILE_CELL_H, MOBILE_GAP = 12, 76, 8
+MOBILE_STAGE_H, MOBILE_FOOTER_H = 28, 40
+MOBILE_FONTS = {"title": 18, "triage": 16, "stage": 15, "component": 17,
+                "metric": 15, "bar": 13, "wire": 13, "stamp": 12}
+
+
+def _ink_on(col):
+    def lum(c):
+        f = lambda v: (v/255/12.92 if v/255 <= 0.03928 else ((v/255+0.055)/1.055)**2.4)
+        return 0.2126*f(c[0]) + 0.7152*f(c[1]) + 0.0722*f(c[2])
+    L = lum(col)
+    return (0, 0, 0) if (L + 0.05) / 0.05 >= 1.05 / (L + 0.05) else (255, 255, 255)
+
+
+def _check_mobile_width(width):
+    if width is None:
+        return MOBILE_DEFAULT_W
+    if not isinstance(width, int) or isinstance(width, bool) \
+            or not MOBILE_MIN_W <= width <= MOBILE_MAX_W:
+        raise SystemExit(f"error: mobile width {width!r} outside "
+                         f"{MOBILE_MIN_W}..{MOBILE_MAX_W}px (fail-visible, not shrunk text)")
+    return width
+
+
+def _env_flag(name):
+    v = os.environ.get(name)
+    if v is None:
+        return None
+    if v.strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    if v.strip().lower() in ("0", "false", "no", "off", ""):
+        return False
+    raise SystemExit(f"error: {name}={v!r} not a boolean (1/0)")
+
+
+def _resolve_flag(value, env_name, default=False):
+    if value is not None:
+        return bool(value)
+    env = _env_flag(env_name)
+    return default if env is None else env
+
+
+def _fit(d, text, fnt, max_w):
+    text = str(text)
+    if max_w <= 0:
+        return ""
+    if d.textlength(text, font=fnt) <= max_w:
+        return text
+    while text and d.textlength(text + "…", font=fnt) > max_w:
+        text = text[:-1]
+    return text + "…" if text else "…"
+
+
+def _wrap(d, text, fnt, max_w, max_lines=2):
+    words = [_fit(d, w, fnt, max_w) if d.textlength(w, font=fnt) > max_w else w
+             for w in _clean_text(text).split()]
+    lines, cur = [], ""
+    for word in words:
+        trial = f"{cur} {word}".strip()
+        if cur and d.textlength(trial, font=fnt) > max_w:
+            lines.append(cur); cur = word
+            if len(lines) == max_lines:
+                break
+        else:
+            cur = trial
+    else:
+        if cur:
+            lines.append(cur)
+    if len(lines) == max_lines:
+        used = len(" ".join(lines).split())
+        rest = " ".join(words[used - len(lines[-1].split()):]) if words else lines[-1]
+        lines[-1] = _fit(d, rest, fnt, max_w)
+    return lines or [""]
+
+
+def _pack(d, items, fnt, max_w, sep="  "):
+    items = [_fit(d, it, fnt, max_w) if d.textlength(str(it), font=fnt) > max_w else it
+             for it in items]
+    lines, cur = [], ""
+    for item in items:
+        trial = f"{cur}{sep}{item}" if cur else item
+        if cur and d.textlength(trial, font=fnt) > max_w:
+            lines.append(cur); cur = item
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _atomic_write(path, data):
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(data); fh.flush(); os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _snapshot():
+    """One consistent board state: stages/counts/errors/stale captured together
+    so image, header and alt text can never describe different moments."""
     stages, counts = resolved_cells()
-    cols = max(len(c) for _, c in stages)
-    width = LABEL_W + cols * (CELL_W + GAP) + GAP
-    height = HEADER_H + len(stages) * (CELL_H + GAP) + GAP + 22
-    header = (COLORS["header_alert"] if ERRORS or not counts or counts.get("needs_human") or counts.get("failed")
-              else COLORS["header_warn"] if counts.get("blocked") or counts.get("stalled")
-              or any(c.get("doc_only") for _, cs in stages for c in cs) else COLORS["header_ok"])
+    return {"title": MAP.get("title", "PIPELINE BOARD"), "stages": stages,
+            "counts": counts, "errors": ERRORS, "stale": bool(STALE),
+            "as_of": LAST_TS or None,  # unknown, never fabricated as now
+            "doc_only": any(c.get("doc_only") for _, cs in stages for c in cs)}
+
+
+def _health(snap):
+    counts = snap["counts"]
+    if snap["errors"] or not counts or counts.get("needs_human") or counts.get("failed"):
+        return COLORS["header_alert"], "ALERT"
+    if counts.get("blocked") or counts.get("stalled") or snap["doc_only"]:
+        return COLORS["header_warn"], "WARN"
+    return COLORS["header_ok"], "OK"
+
+
+def _stamp(snap, health):
+    when = (time.strftime("as of %H:%MZ", time.gmtime(snap["as_of"]))
+            if snap["as_of"] else "as of unknown")
+    s = when + f" - {health}"
+    if snap["errors"]:
+        s += f" ERRORS={snap['errors']}" + (" STALE" if snap["stale"] else "")
+    return s
+
+
+def alt_json(snap=None):
+    snap = _snapshot() if snap is None else snap
+    _, health = _health(snap)
+    counts = {s: snap["counts"].get(s, 0) for s in TRIAGE_ORDER}
+    stages, attention = [], []
+    for stage, cells in snap["stages"]:
+        out_cells = []
+        for c in cells:
+            cell = {"wire": _clean_text(c["wire"], 64),
+                    "lane": _clean_text(c.get("lane", ""), 64),
+                    "component": _clean_text(c["component"], 200),
+                    "status": c["status"],
+                    "metric": _clean_text(c.get("metric", "") or "", 500),
+                    "bar": _clean_text(c.get("bar", "") or "", 500),
+                    "source": "live" if c.get("live")
+                              else _clean_text(c.get("source", "map"), 64),
+                    "doc_only": bool(c.get("doc_only"))}
+            out_cells.append(cell)
+            if c["status"] in TRIAGE_ORDER[:4]:
+                attention.append({"stage": _clean_text(stage, 200), **cell})
+        stages.append({"stage": _clean_text(stage, 200), "cells": out_cells})
+    attention.sort(key=lambda c: TRIAGE_ORDER.index(c["status"]))
+    data = {"title": _clean_text(snap["title"], 300), "health": health.lower(),
+            "stale": snap["stale"] or not snap["as_of"], "errors": snap["errors"],
+            "as_of": (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(snap["as_of"]))
+                      if snap["as_of"] else None),
+            "triage": [{"status": s, "label": TRIAGE_LABELS[s], "count": counts[s]}
+                       for s in TRIAGE_ORDER],
+            "counts": counts, "attention": attention, "stages": stages,
+            "legend": {s: _clean_text(THEME["glyphs"].get(s, "?"), 8)
+                       for s in TRIAGE_ORDER},
+            "reading_order": "triage header, then stages top to bottom, cells in order"}
+    triage = ", ".join(f"{t['label']} {t['count']}" for t in data["triage"])
+    lines = [str(data["title"]),
+             f"Triage: {triage}. Health: {data['health']}. "
+             + (f"As of {data['as_of']}." if data["as_of"] else "As of unknown.")
+             + (" STALE/ERROR: do not trust as current."
+                if data["stale"] or data["errors"] else "")]
+    if attention:
+        lines.append("Needs attention first:")
+        for c in attention:
+            lines.append(f"- {c['component']} [{c['wire']}] {c['status']}"
+                         + (f": {c['metric']}" if c["metric"] else "")
+                         + (f"; {c['bar']}" if c["bar"] else "")
+                         + f" (stage {c['stage']}, lane {c['lane']}, {c['source']})")
+    else:
+        lines.append("Needs attention first: none.")
+    lines.append("Stages in reading order:")
+    for st in stages:
+        lines.append(f"{st['stage']}:")
+        for c in st["cells"]:
+            lines.append(f"- {c['component']} [{c['wire']}] {c['status']}"
+                         + (f": {c['metric']}" if c["metric"] else "")
+                         + (f"; {c['bar']}" if c["bar"] else "")
+                         + f" (lane {c['lane']}, {c['source']}"
+                         + (", doc-only, not live" if c["doc_only"] else "") + ")")
+    lines.append("Legend: " + ", ".join(f"{g}={s}" for s, g in data["legend"].items())
+                 + ". Status is also written in words on every cell; color is never the only signal.")
+    data["alt_text"] = "\n".join(lines) + "\n"
+    return data
+
+
+def alt_text(snap=None):
+    return alt_json(snap)["alt_text"]
+
+
+def alt_paths(out):
+    """<out>.alt.txt/.alt.json — full image name included, so board.gif and
+    board.png sidecars can never overwrite each other."""
+    return str(out) + ".alt.txt", str(out) + ".alt.json"
+
+
+def _legacy_alt_paths(out):
+    root, ext = os.path.splitext(str(out))
+    if ext.lower() not in (".gif", ".png"):
+        return ()
+    return root + ".alt.txt", root + ".alt.json"
+
+
+def _remove_alt(out):
+    """Delete alt sidecars (incl. pre-rename root-named ones): --no-alt
+    must not leave stale alt describing a previous state."""
+    for path in alt_paths(out) + _legacy_alt_paths(out):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def write_alt(out, snap=None, data=None):
+    data = alt_json(snap) if data is None else data
+    txt_path, json_path = alt_paths(out)
+    _atomic_write(txt_path, data["alt_text"].encode())
+    _atomic_write(json_path, (json.dumps(data, indent=1) + "\n").encode())
+    for path in _legacy_alt_paths(out):
+        if path not in (txt_path, json_path):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+    return txt_path, json_path
+
+
+def _mobile_header(snap, w):
+    d = ImageDraw.Draw(Image.new("RGB", (w, 8)))
+    col, health = _health(snap)
+    max_w = w - 2 * MOBILE_MARGIN
+    title_lines = _wrap(d, snap["title"], font(MOBILE_FONTS["title"], True),
+                        max_w, max_lines=2)
+    triage_lines = _pack(d, [f"{TRIAGE_LABELS[s]} {snap['counts'].get(s, 0)}"
+                             for s in TRIAGE_ORDER],
+                         font(MOBILE_FONTS["triage"], True), max_w)
+    header_h = 8 + len(title_lines) * 22 + 4 + len(triage_lines) * 20 + 4 + 16 + 8 + 4
+    return {"color": col, "health": health, "title_lines": title_lines,
+            "triage_lines": triage_lines, "header_h": header_h}
+
+
+def layout_mobile(snap=None, width=None):
+    """Vertical layout: one full-width cell per row, stage band above its cells.
+    Returns (w, h, pos-by-wire)."""
+    snap = _snapshot() if snap is None else snap
+    w = _check_mobile_width(width)
+    y, pos = _mobile_header(snap, w)["header_h"], {}
+    for _, cells in snap["stages"]:
+        y += MOBILE_STAGE_H
+        for c in cells:
+            pos[c["wire"]] = (MOBILE_MARGIN, y)
+            y += MOBILE_CELL_H + MOBILE_GAP
+    return w, y + MOBILE_FOOTER_H, pos
+
+
+def _fit_wire(d, glyph, wire, label, fnt, max_w):
+    """Glyph + wire + status word fitted to max_w: a 64-char wire truncates
+    with an ellipsis, the status word always survives."""
+    full = f"{glyph} {wire} {label}"
+    if d.textlength(full, font=fnt) <= max_w:
+        return full
+    suffix = f" {label}"
+    room = max_w - d.textlength(f"{glyph} …{suffix}", font=fnt)
+    if room <= 0:
+        return _fit(d, full, fnt, max_w)
+    w = str(wire)
+    while w and d.textlength(w, font=fnt) > room:
+        w = w[:-1]
+    return f"{glyph} {w}…{suffix}"
+
+
+def _draw_cell(d, x, y, c, cw, ch, large=False, frame=0):
+    col = COLORS.get(c["status"], COLORS["failed"])
+    if frame:  # animated frame only; frame 0 / reduced-motion is steady
+        if c["status"] == "working":
+            col = tuple(int(v * 0.82) for v in col)
+        if c["status"] == "needs_human":
+            col = (245, 245, 245)
+    ink = _ink_on(col)
+    d.rounded_rectangle([x, y, x + cw, y + ch], 7, fill=col)
+    mark = 0
+    if c["status"] == "needs_human":
+        d.rounded_rectangle([x+1, y+1, x+cw-1, y+ch-1], 7, outline=ink, width=3)
+        d.rounded_rectangle([x+5, y+5, x+cw-5, y+ch-5], 5, outline=ink, width=1)
+        d.text((x+cw-28, y+4), "!!", font=font(17 if large else 14, True), fill=ink)
+        mark = 34
+    elif c["status"] == "blocked":
+        for bx in (x+cw-24, x+cw-15):
+            d.rectangle([bx, y+6, bx+5, y+22], fill=ink)
+        mark = 32
+    elif c["status"] == "failed":
+        d.line([x+cw-24, y+6, x+cw-9, y+21], fill=ink, width=3)
+        d.line([x+cw-9, y+6, x+cw-24, y+21], fill=ink, width=3)
+        mark = 32
+    if large:
+        f_comp, f_met = font(MOBILE_FONTS["component"], True), font(MOBILE_FONTS["metric"], True)
+        f_bar, f_wire = font(MOBILE_FONTS["bar"]), font(MOBILE_FONTS["wire"], True)
+        wire = _fit_wire(d, THEME['glyphs'].get(c['status'], '?'), c['wire'],
+                         c['status'].upper(), f_wire, cw - 20)
+        wire_w = d.textlength(wire, font=f_wire)
+        d.text((x + 10, y + 6), _fit(d, _clean_text(c["component"]), f_comp, cw - 20 - mark),
+               font=f_comp, fill=ink)
+        d.text((x + 10, y + 30), _fit(d, _clean_text(c.get("metric", "") or ""), f_met, cw - 20),
+               font=f_met, fill=ink)
+        d.text((x + 10, y + 53), _fit(d, _clean_text(c.get("bar", "") or ""), f_bar, cw - 28 - wire_w),
+               font=f_bar, fill=ink)
+        d.text((x + cw - 10 - wire_w, y + 53), wire, font=f_wire, fill=ink)
+    else:
+        f_wire = font(10, True)
+        wire = _fit_wire(d, THEME['glyphs'].get(c['status'], '?'), c['wire'],
+                         c['status'][:4], f_wire, cw - 16)
+        wire_w = d.textlength(wire, font=f_wire)
+        d.text((x + 8, y + 4), _fit(d, _clean_text(c["component"]), font(13, True),
+                                    cw - 16 - mark), font=font(13, True), fill=ink)
+        d.text((x + 8, y + 22), _fit(d, _clean_text(c.get("metric", "") or ""),
+                                     font(13, True), cw - 16),
+               font=font(13, True), fill=ink)
+        d.text((x + 8, y + 40), _fit(d, _clean_text(c.get("bar", "") or ""), font(10),
+                                     cw - 24 - wire_w), font=font(10), fill=ink)
+        d.text((x + cw - 8 - wire_w, y + 40), wire, font=f_wire, fill=ink)
+
+
+def _palette_img():
+    pal_cols = []
+    for k in ("bg","ink","muted","arrow","border","working","done","blocked","failed","needs_human","stalled","pulse",
+              "header_ok","header_warn","header_alert"):
+        if COLORS[k] not in pal_cols: pal_cols.append(COLORS[k])
+    pal = (pal_cols + [(i, i, i) for i in range(0, 256, 2)])[:256]
+    pal += [(0, 0, 0)] * (256 - len(pal))
+    pimg = Image.new("P", (1, 1)); pimg.putpalette([v for c in pal for v in c])
+    return pimg
+
+
+def render(out_paths, mobile=None, width=None, reduced_motion=None, alt=None):
+    """Render the board. Default: desktop 2-frame GIF (steady frame 0, pulse/
+    flash frame 1). mobile/reduced_motion/alt=None resolves from
+    FLEET_MOBILE/FLEET_REDUCED_MOTION/FLEET_ALT. A .png out is static PNG +
+    alt sidecars. Returns (width, height, counts) as before."""
+    if width is not None and mobile is None:
+        mobile = True
+    mobile = _resolve_flag(mobile, "FLEET_MOBILE")
+    reduced = _resolve_flag(reduced_motion, "FLEET_REDUCED_MOTION")
+    # alt stays None here: default is per-output (.png -> alt, .gif -> env/off),
+    # explicit alt=False must win even for PNG (delete sidecars, embed none)
+    alt_env = _env_flag("FLEET_ALT")
+    if mobile:
+        width = _check_mobile_width(width)
+    elif width is not None:
+        raise SystemExit("error: width only applies to mobile mode (--mobile)")
+    snap = _snapshot()
+    stages, counts = snap["stages"], snap["counts"]
+    header, health = _health(snap)
+    ink = _ink_on(header)  # never white-on-yellow: ink follows header luminance
+    if mobile:
+        width, height, pos = layout_mobile(snap, width)
+        header_h = _mobile_header(snap, width)["header_h"]
+    else:
+        cols = max(len(c) for _, c in stages)
+        width = LABEL_W + cols * (CELL_W + GAP) + GAP
+        height = HEADER_H + len(stages) * (CELL_H + GAP) + GAP + 22
+        header_h = HEADER_H
     frames = []
-    for frame in range(2):
+    for frame in range(1 if reduced else 2):
         img = Image.new("RGB", (width, height), BG)
         d = ImageDraw.Draw(img)
-        d.rectangle([0, 0, width, HEADER_H - 4], fill=header)
-        _labs = (("needs_human","!NEEDS"),("failed","FAILED"),("blocked","BLOCKED"),
-                 ("working","WORKING"),("done","DONE")) if width >= 720 else \
-                (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
-        rollup = "  ".join(f"{lab}{counts.get(s,0)}" if len(lab)==1 else f"{lab} {counts.get(s,0)}"
-                           for s, lab in _labs)
-        d.text((10, 8), MAP.get("title", "PIPELINE BOARD"),
-               font=font(17, True), fill=(255, 255, 255))
-        d.text((width - 10 - d.textlength(rollup, font=font(13, True)), 10), rollup, font=font(13, True), fill=(255,255,255))
-        d.text((10, HEADER_H - 16), time.strftime("as of %H:%MZ", time.gmtime())
-               + (f" ERRORS={ERRORS}" if ERRORS else ""), font=font(9), fill=(255,255,255))
-        y = HEADER_H
-        for stage, cells in stages:
-            d.text((8, y + CELL_H // 2 - 8), stage, font=font(13, True), fill=MUTED)
-            for i, c in enumerate(cells):
-                x = LABEL_W + i * (CELL_W + GAP)
-                col = COLORS.get(c["status"], COLORS["failed"])
-                if c["status"] == "working":  # pulse
-                    f = 0.82 + 0.18 * (frame % 2)
-                    col = tuple(int(v * f) for v in col)
-                if c["status"] == "needs_human" and frame % 2:  # flash
-                    col = (245, 245, 245)
-                d.rounded_rectangle([x, y, x + CELL_W, y + CELL_H], 7, fill=col)
-                _ink0 = (0,0,0) if sum(col) > 380 else (255,255,255)
-                if c["status"] == "needs_human":  # double frame + !! = waiting on YOU
-                    d.rounded_rectangle([x+1,y+1,x+CELL_W-1,y+CELL_H-1],7,outline=_ink0,width=3)
-                    d.rounded_rectangle([x+5,y+5,x+CELL_W-5,y+CELL_H-5],5,outline=_ink0,width=1)
-                    d.text((x+CELL_W-24,y+3),"!!",font=font(14,True),fill=_ink0)
-                elif c["status"] == "blocked":  # pause bars = waiting on someone else
-                    for bx in (x+CELL_W-22, x+CELL_W-14):
-                        d.rectangle([bx,y+5,bx+4,y+19],fill=_ink0)
-                elif c["status"] == "failed":
-                    d.line([x+CELL_W-22,y+5,x+CELL_W-8,y+19],fill=_ink0,width=3)
-                    d.line([x+CELL_W-8,y+5,x+CELL_W-22,y+19],fill=_ink0,width=3)
-                _f = lambda v: (v/255/12.92 if v/255 <= 0.03928 else ((v/255+0.055)/1.055)**2.4)
-                _L = 0.2126*_f(col[0]) + 0.7152*_f(col[1]) + 0.0722*_f(col[2])
-                ink = (0,0,0) if (_L+0.05)/0.05 >= 1.05/(_L+0.05) else (255,255,255)
-                d.text((x + 8, y + 4), c["component"], font=font(13, True), fill=ink)
-                d.text((x + 8, y + 22), c["metric"], font=font(13, True), fill=ink)
-                d.text((x + 8, y + 40), c["bar"], font=font(10), fill=ink)
-                wire = f"{THEME['glyphs'].get(c['status'],'?')} {c['wire']} {c['status'][:4]}"
-                d.text((x + CELL_W - 8 - d.textlength(wire, font=font(10)), y + 40),
-                       wire, font=font(10, True), fill=ink)
-            y += CELL_H + GAP
-        d.text((10, y + 2), " ".join(f"{g}={k}" for k, g in THEME["glyphs"].items()) + "  cell=health/metric",
-               font=font(11), fill=MUTED)
-        # reserve status colors (incl. alert red) in palette: never quantized away
-        pal_cols = []
-        for k in ("bg","ink","muted","arrow","border","working","done","blocked","failed","needs_human","stalled","pulse",
-                  "header_ok","header_warn","header_alert"):
-            if COLORS[k] not in pal_cols: pal_cols.append(COLORS[k])
-        pal = (pal_cols + [(i,i,i) for i in range(0,256,2)])[:256]
-        pal += [(0,0,0)] * (256 - len(pal))
-        pimg = Image.new("P", (1,1)); pimg.putpalette([v for c in pal for v in c])
-        frames.append(img.quantize(palette=pimg, dither=Image.NONE))
+        if mobile:
+            hdr = _mobile_header(snap, width)
+            d.rectangle([0, 0, width, header_h - 4], fill=header)
+            y = 8
+            for line in hdr["title_lines"]:
+                d.text((MOBILE_MARGIN, y), line,
+                       font=font(MOBILE_FONTS["title"], True), fill=ink)
+                y += 22
+            y += 4
+            for line in hdr["triage_lines"]:
+                d.text((MOBILE_MARGIN, y), line,
+                       font=font(MOBILE_FONTS["triage"], True), fill=ink)
+                y += 20
+            d.text((MOBILE_MARGIN, y + 4), _stamp(snap, health),
+                   font=font(MOBILE_FONTS["stamp"], True), fill=ink)
+            y = header_h
+            cell_w = width - 2 * MOBILE_MARGIN
+            for stage, cells in stages:
+                d.text((MOBILE_MARGIN, y + 4),
+                       _fit(d, _clean_text(stage), font(MOBILE_FONTS["stage"], True), cell_w),
+                       font=font(MOBILE_FONTS["stage"], True), fill=MUTED)
+                d.line([MOBILE_MARGIN, y + MOBILE_STAGE_H - 3, width - MOBILE_MARGIN,
+                        y + MOBILE_STAGE_H - 3], fill=COLORS["arrow"], width=1)
+                y += MOBILE_STAGE_H
+                for c in cells:
+                    _draw_cell(d, MOBILE_MARGIN, y, c, cell_w, MOBILE_CELL_H,
+                               large=True, frame=frame)
+                    y += MOBILE_CELL_H + MOBILE_GAP
+            legend = " ".join(f"{THEME['glyphs'].get(s,'?')}={s}" for s in TRIAGE_ORDER)
+            for j, line in enumerate(_pack(d, legend.split(), font(12), cell_w)):
+                d.text((MOBILE_MARGIN, y + 2 + j * 16), line, font=font(12), fill=MUTED)
+        else:
+            d.rectangle([0, 0, width, HEADER_H - 4], fill=header)
+            _labs = (("needs_human","!NEEDS"),("failed","FAILED"),("blocked","BLOCKED"),
+                     ("working","WORKING"),("done","DONE")) if width >= 720 else \
+                    (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
+            rollup = "  ".join(f"{lab}{counts.get(s,0)}" if len(lab)==1 else f"{lab} {counts.get(s,0)}"
+                               for s, lab in _labs)
+            f_roll = font(13, True)
+            for _sz in (13, 12, 11, 10, 9):
+                f_roll = font(_sz, True)
+                if d.textlength(rollup, font=f_roll) <= width - 20:
+                    break
+            rollup = _fit(d, rollup, f_roll, width - 20)
+            roll_w = d.textlength(rollup, font=f_roll)
+            d.text((width - 10 - roll_w, 8), rollup, font=f_roll, fill=ink)
+            title = _clean_text(snap["title"])
+            f_title = font(17, True)
+            for size in (17, 16, 15, 14, 13):
+                f_title = font(size, True)
+                if d.textlength(title, font=f_title) <= width - 30 - roll_w:
+                    break
+            d.text((10, 5), _fit(d, title, f_title, width - 30 - roll_w),
+                   font=f_title, fill=ink)
+            d.text((10, HEADER_H - 15), _stamp(snap, health),
+                   font=font(10, True), fill=ink)
+            y = HEADER_H
+            for stage, cells in stages:
+                d.text((8, y + CELL_H // 2 - 8),
+                       _fit(d, _clean_text(stage), font(13, True), LABEL_W - 12),
+                       font=font(13, True), fill=MUTED)
+                for i, c in enumerate(cells):
+                    x = LABEL_W + i * (CELL_W + GAP)
+                    _draw_cell(d, x, y, c, CELL_W, CELL_H, frame=frame)
+                y += CELL_H + GAP
+            footer = (" ".join(f"{g}={k}" for k, g in THEME["glyphs"].items())
+                      + "  cell=health/metric")
+            d.text((10, y + 2), _fit(d, footer, font(11), width - 20),
+                   font=font(11), fill=MUTED)
+        frames.append(img)
+    data = alt_json(snap)  # one snapshot: embedded alt == sidecar alt
     for out in out_paths:  # atomic: tmp + rename
-        tmp = f"{out}.tmp{os.getpid()}.gif"
-        frames[0].save(tmp, save_all=True, append_images=frames[1:],
-                       duration=600, loop=0, optimize=False)
+        is_png = str(out).lower().endswith(".png")
+        out_alt = alt if alt is not None else (
+            alt_env if alt_env is not None else is_png)
+        if not out_alt:
+            _remove_alt(out)  # --no-alt never leaves stale alt behind
+        tmp = f"{out}.tmp{os.getpid()}"
+        if is_png:
+            info = PngInfo()
+            info.add_text("Title", _clean_text(snap["title"], 300))
+            if out_alt:
+                info.add_text("Description", data["alt_text"])
+            frames[0].save(tmp, format="PNG", pnginfo=info)
+        else:
+            q = [f.quantize(palette=_palette_img(), dither=Image.NONE) for f in frames]
+            kw = {"comment": data["alt_text"].encode()} if (reduced and out_alt) else {}
+            q[0].save(tmp, format="GIF", save_all=True, append_images=q[1:],
+                      duration=600, loop=0, optimize=False, **kw)
         os.replace(tmp, out)
+        if out_alt:
+            write_alt(out, snap, data=data)
     return width, height, counts
+
+
+def export_static(out, mobile=None, width=None):
+    """Static PNG (or single-frame GIF) + alt sidecars; returns a summary
+    dict. mobile=None resolves FLEET_MOBILE; width implies mobile."""
+    if width is not None and mobile is None:
+        mobile = True
+    w, h, counts = render([out], mobile=mobile, width=width,
+                          reduced_motion=True, alt=True)
+    mobile = _resolve_flag(mobile, "FLEET_MOBILE")
+    txt_path, json_path = alt_paths(out)
+    return {"path": out, "size": (w, h), "counts": counts,
+            "bytes": os.path.getsize(out), "frames": 1, "mobile": bool(mobile),
+            "alt_txt": txt_path, "alt_json": json_path}
+
 
 
 def legend():
@@ -203,12 +664,15 @@ def legend():
     for stage, cells in stages:
         for c in cells:
             src = "live" if c.get("live") else c.get("source", "map")
-            print(f"{stage:8} {c['wire']} {c['component']:20} {c['status']:14} "
-                  f"{c['metric']:16} bar:{c['bar']:24} lane:{c['lane']} [{src}]")
+            print(f"{_clean_text(stage, 8):8} {c['wire']} "
+                  f"{_clean_text(c['component'], 20):20} {c['status']:14} "
+                  f"{_clean_text(c.get('metric', '') or '', 16):16} "
+                  f"bar:{_clean_text(c.get('bar', '') or '', 24):24} "
+                  f"lane:{c['lane']} [{src}]")
     print("rollup", counts)
 
 
-def update(msg, dry=False):
+def update(msg, dry=False, render_kw=None):
     parts = msg.strip().split()
     if len(parts) < 2 or len(parts) > 8 or parts[1] not in WIRE_STATUS:
         raise SystemExit(f"bad wire update {msg!r}: <wire> <working|done|blocked|fail|?> [metric] [next]")
@@ -246,10 +710,36 @@ def update(msg, dry=False):
         with open(CHECKINS, "a") as fh:
             fh.write(json.dumps(row) + "\n"); fh.flush(); os.fsync(fh.fileno())
         w, h, counts = render([os.path.join(HERE, "fleet.gif"),
-                               os.path.join(HERE, "arch-fleet.gif")])
+                               os.path.join(HERE, "arch-fleet.gif")],
+                              **(render_kw or {}))
     finally:
         lock_fh.close()
     print(f"rendered {w}x{h} counts={counts}")
+
+
+def _pop_flags(argv):
+    """--mobile/--desktop --width N --reduced-motion/--motion --alt/--no-alt
+    --static --out PATH. Returns (render kwargs, out or None, remaining)."""
+    kw, out, rest, i = {}, None, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--mobile": kw["mobile"] = True
+        elif a == "--desktop": kw["mobile"] = False
+        elif a == "--reduced-motion": kw["reduced_motion"] = True
+        elif a == "--motion": kw["reduced_motion"] = False
+        elif a == "--alt": kw["alt"] = True
+        elif a == "--no-alt": kw["alt"] = False
+        elif a == "--static": kw["reduced_motion"] = True; kw["alt"] = True
+        elif a in ("--width", "--out"):
+            i += 1
+            if i >= len(argv): raise SystemExit(f"error: {a} needs a value")
+            if a == "--out": out = argv[i]
+            else:
+                try: kw["width"] = int(argv[i])
+                except ValueError: raise SystemExit(f"error: --width {argv[i]!r} not an integer")
+        else: rest.append(a)
+        i += 1
+    return kw, out, rest
 
 
 if __name__ == "__main__":
@@ -259,16 +749,25 @@ if __name__ == "__main__":
         BG, INK, MUTED = COLORS["bg"], COLORS["ink"], COLORS["muted"]
         del sys.argv[_i:_i + 2]
     cmd = sys.argv[1] if len(sys.argv) > 1 else "render"
+    kw, out, rest = _pop_flags(sys.argv[2:])
     if cmd == "render":
-        outs = [os.path.join(HERE, "fleet.gif"), os.path.join(HERE, "arch-fleet.gif")]
-        if "--out" in sys.argv:
-            outs = [sys.argv[sys.argv.index("--out") + 1]]
-        w, h, counts = render(outs)
+        outs = [out] if out else [os.path.join(HERE, "fleet.gif"),
+                                  os.path.join(HERE, "arch-fleet.gif")]
+        w, h, counts = render(outs, **kw)
         sizes = {os.path.basename(o): os.path.getsize(o) for o in outs}
-        print(f"pipeline board {w}x{h} frames=2 counts={counts} bytes={sizes}")
+        frames = Image.open(outs[0]).n_frames if outs[0].lower().endswith(".gif") else 1
+        print(f"pipeline board {w}x{h} frames={frames} counts={counts} bytes={sizes}")
+    elif cmd == "export":  # static PNG + alt sidecars
+        print(export_static(out or os.path.join(HERE, "arch-fleet.png"),
+                            mobile=kw.get("mobile"), width=kw.get("width")))
+    elif cmd == "alt":
+        if out:
+            print(write_alt(out))
+        else:
+            print(alt_text(), end="")
     elif cmd == "legend":
         legend()
     elif cmd == "update":
-        update(sys.argv[2], dry="--dry-run" in sys.argv)
+        update(rest[0], dry="--dry-run" in rest, render_kw=kw)
     else:
         raise SystemExit(__doc__)

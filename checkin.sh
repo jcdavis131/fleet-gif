@@ -3,6 +3,10 @@
 #   status: working|done|blocked|needs_human|failed
 #   or:   ./checkin.sh --micro '0d:oa=87%>oc' [agent]  (docs/PROTOCOL.md)
 # MICRO=1 also prints micro code. ARCH=1 renders pipeline board instead.
+# Scale: display is capped (60 cells, exceptions grouped per band with
+# exact counts), so the append below stays micro (<~900B) at 100+ lanes;
+# a check-in that moves cell identities, or FLEET_COMPACT_BYTES /
+# FLEET_COMPACT_FRAMES budgets, triggers a compaction full render instead.
 # Append-only JSONL SSOT, monotonic seq under lock. Lock timeout/missing
 # flock: row spools to checkins.spool.jsonl (never dropped) exit=3; next
 # successful check-in drains spool first, seqs in spool order.

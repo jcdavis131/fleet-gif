@@ -1,9 +1,11 @@
 // fleet-gif: zero-dependency Rust. JSONL checkins -> tiny animated GIF89a.
 // Usage: fleet-gif [checkins.jsonl] [out.gif] [now_epoch]          (full render / compaction)
 //        fleet-gif append [checkins.jsonl] [fleet.gif] <agent> <lane> [now_epoch]
-//          micro-stack: append only header + changed-cell sub-rectangle frames
-//          (disposal=1, keep previous) before the GIF trailer. No full redraw.
-//          Falls back to full render if the cell does not fit the existing canvas.
+//          micro-stack ONLY when triage (header counts + header color) is
+//          unchanged, so frame 0's triage stays current: append header +
+//          changed-cell sub-rectangles (disposal=1) before the trailer.
+//          Any triage change compacts (full render), so frame 0 is never
+//          stale triage. Also compacts if order/geometry/canvas moved.
 use std::collections::HashMap;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -200,33 +202,178 @@ fn sorted_cells(cells:&[Checkin],now:i64)->Vec<Checkin>{
         .then(a.agent.cmp(&b.agent)).then(a.lane.cmp(&b.lane)));
     v}
 #[derive(Clone)]
-struct Disp{c:Checkin,count:usize} // count>1 = collapsed summary cell
-// Scale: past 24 lanes, done collapses to one summary cell (exceptions and
-// working stay individual); past 60 display cells, excess fresh working
-// collapses too. needs/failed/blocked/stale are NEVER collapsed.
+struct Disp{c:Checkin,count:usize,members:Vec<(String,String)>,summary:bool}
+// count==members.len(); a summary cell (fleet/*-more, fleet/done) folds
+// count lanes of ONE band. Members let append repaint the summary cell a
+// folded lane belongs to instead of forcing a full render.
+fn indiv(c:Checkin)->Disp{let m=vec![(c.agent.clone(),c.lane.clone())];
+    Disp{c,count:1,members:m,summary:false}}
+fn summary(band:&[Checkin],lane:&str,label:&str,ts:i64)->Disp{
+    // Group evidence in the legend note: which agents the folded lanes
+    // belong to (top 4 by count, then "+k agents"). JSONL stays truth.
+    let mut per:Vec<(String,usize)>=Vec::new();
+    for c in band{match per.iter_mut().find(|(a,_)|*a==c.agent){
+        Some(e)=>e.1+=1,None=>per.push((c.agent.clone(),1))}}
+    per.sort_by(|a,b|b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let groups:Vec<String>=per.iter().take(4).map(|(a,n)|format!("{}:{}",a,n)).collect();
+    let more=if per.len()>4{format!(" +{} agents",per.len()-4)}else{String::new()};
+    let mut c=band[0].clone();
+    c.agent="fleet".into();c.lane=lane.into();c.ts=ts;
+    c.note=format!("{} {} collapsed [{}]{}",band.len(),label,groups.join(","),more);
+    Disp{members:band.iter().map(|c|(c.agent.clone(),c.lane.clone())).collect(),
+        count:band.len(),c,summary:true}}
+// Scale (v0.2): display is hard-capped at DISPLAY_CAP cells however many
+// lanes exist, so canvas height and append bytes are bounded by the cap,
+// not by fleet size. Past 24 lanes done collapses to one summary. Past
+// the cap, quota is exception-first: needs/failed/blocked get individual
+// cells (weighted among themselves) before ANY stale/fresh working lane
+// gets one; working bands keep a reserved summary meanwhile. Every band
+// keeps ONE summary cell for its remainder, in that band's own shape/color
+// with its exact count. Exceptions are grouped, never dropped and never
+// merged into a generic bucket; header counts stay exact at any scale.
+const DISPLAY_CAP:usize=60;
 fn display_cells(cells:&[Checkin],now:i64)->Vec<Disp>{
     let sorted=sorted_cells(cells,now);
-    if sorted.len()<=24{return sorted.into_iter().map(|c|Disp{c,count:1}).collect();}
-    let mut out:Vec<Disp>=Vec::new(); let mut done:Vec<Checkin>=Vec::new();
-    for c in sorted{ if c.status=="done"{done.push(c);} else {out.push(Disp{c,count:1});} }
-    if out.len()>59{
-        let excess=out.split_off(59);
-        let (mut keep,mut fold)=(Vec::new(),Vec::new());
-        for d in excess{ if d.c.status=="working"&&now-d.c.ts<=900{fold.push(d);}else{keep.push(d);} }
-        out.extend(keep);
-        if !fold.is_empty(){let n=fold.len();let mut c=fold[0].c.clone();
-            c.agent="fleet".into();c.lane="working-more".into();
-            c.note=format!("{} working collapsed",n);out.push(Disp{c,count:n});}
-    }
-    if !done.is_empty(){let n=done.len();let mut c=done[0].clone();
-        c.agent="fleet".into();c.lane="done".into();
-        c.note=format!("{} done collapsed",n);out.push(Disp{c,count:n});}
+    if sorted.len()<=24{return sorted.into_iter().map(indiv).collect();}
+    // bands by rank: 0 needs, 1 failed, 2 blocked, 3 stale, 4 fresh, 5 done
+    let mut bands:[Vec<Checkin>;6]=Default::default();
+    for c in sorted{bands[rank(&c,now) as usize].push(c);}
+    let done_sum=if bands[5].is_empty(){None}else{
+        let newest=bands[5].iter().map(|c|c.ts).max().unwrap();
+        Some(summary(&bands[5],"done","done",newest))};
+    let indiv_n:usize=bands[..5].iter().map(|b|b.len()).sum();
+    if indiv_n+done_sum.is_some() as usize<=DISPLAY_CAP{
+        let mut out:Vec<Disp>=bands[..5].iter().flatten().cloned().map(indiv).collect();
+        if let Some(d)=done_sum{out.push(d);}
+        return out;}
+    // Over cap: reserve one summary slot per non-empty band (+done), spend
+    // the rest exception-first: weighted round-robin inside
+    // needs/failed/blocked (x3/x2/x2) until they are all individual or the
+    // budget is gone, only then stale, only then fresh working. A working
+    // individual cell never displaces a folded exception.
+    let reserve=bands[..5].iter().filter(|b|!b.is_empty()).count()
+        +done_sum.is_some() as usize;
+    let mut budget=DISPLAY_CAP.saturating_sub(reserve);
+    let mut quota=[0usize;5];
+    for cycle in [&[0usize,0,0,1,1,2,2][..],&[3][..],&[4][..]]{
+        while budget>0{
+            let mut progressed=false;
+            for &b in cycle{
+                if budget==0{break;}
+                if quota[b]<bands[b].len(){quota[b]+=1;budget-=1;progressed=true;}}
+            if !progressed{break;}}}
+    // Backfill: a band shown in full frees its reserved summary slot.
+    loop{
+        let used:usize=quota.iter().sum::<usize>()
+            +bands[..5].iter().zip(&quota).filter(|(b,q)|b.len()>**q).count()
+            +done_sum.is_some() as usize;
+        if used>=DISPLAY_CAP{break;}
+        match (0..5).find(|&b|quota[b]<bands[b].len()){
+            Some(b)=>quota[b]+=1,None=>break}}
+    let names=[("needs-more","needs_human"),("failed-more","failed"),
+        ("blocked-more","blocked"),("stale-more","stale working"),
+        ("working-more","working")];
+    let mut out:Vec<Disp>=Vec::new();
+    for b in 0..5{
+        if bands[b].is_empty(){continue;}
+        // Exception bands: newest exception is ALWAYS individual (a fresh
+        // escalation must not fold into the summary), then oldest waiting.
+        // Other bands: oldest first. Display order inside band = identity.
+        let mut by_age=bands[b].clone();
+        by_age.sort_by(|x,y|x.ts.cmp(&y.ts).then(x.agent.cmp(&y.agent)).then(x.lane.cmp(&y.lane)));
+        let q=quota[b].min(by_age.len());
+        let (mut vis,fold)=if b<=2&&q>0&&q<by_age.len(){
+            let mut idx:Vec<usize>=vec![by_age.len()-1];
+            let mut i=0usize;
+            while idx.len()<q{idx.push(i);i+=1;}
+            idx.sort_unstable();
+            (idx.iter().map(|&i|by_age[i].clone()).collect::<Vec<_>>(),
+             (0..by_age.len()).filter(|i|!idx.contains(i))
+                .map(|i|by_age[i].clone()).collect::<Vec<_>>())
+        }else{
+            let (v,f)=by_age.split_at(q);
+            (v.to_vec(),f.to_vec())};
+        vis.sort_by(|x,y|x.agent.cmp(&y.agent).then(x.lane.cmp(&y.lane)));
+        out.extend(vis.into_iter().map(indiv));
+        if fold.len()==1{out.push(indiv(fold[0].clone()));} // summary x1 = just show it
+        else if !fold.is_empty(){
+            // summary ts = oldest folded: stale/tick age is never hidden
+            let oldest=fold.iter().map(|c|c.ts).min().unwrap();
+            out.push(summary(&fold,names[b].0,names[b].1,oldest));}}
+    if let Some(d)=done_sum{out.push(d);}
+    debug_assert!(out.len()<=DISPLAY_CAP);
     out}
+// Canvas geometry: bounded however large the fleet or theme. Past 24
+// display cells columns widen (target <=8 rows) instead of growing a
+// tall narrow strip nobody can scan. Width/height are capped at
+// MAX_DIM by shrinking columns/cells, so the u16 GIF fields can never
+// wrap and frame allocation stays bounded.
+const MAX_DIM:usize=8192;
+#[derive(Clone,Copy)]
+struct Geom{cols:usize,cw:usize,ch:usize,gap:usize,header:usize,
+    width:usize,height:usize}
+// Exact counts are never abbreviated or clipped: geometry widens cells /
+// canvas to fit them. min_cw fits the widest summary count (small digits
+// at x=12, advance 5, plus freshness-tick clearance) and the 2-digit cell
+// index; min_w fits the whole header label at scale 1 plus the HHMMZ
+// stamp. A narrow theme therefore renders wider, never truncated.
+fn header_label(cells:&[Checkin],now:i64,errors:usize)->String{
+    // Actionable counts first, triage order: !needs Ffailed Bblocked
+    // Wworking Ddone (main four always, incl. zeros; F/S/E when present).
+    let k=counts(cells,now);
+    let mut label=format!("!{}",fmt_count(k.needs));
+    if k.failed>0{label+=&format!("F{}",fmt_count(k.failed));}
+    label+=&format!("B{}W{}D{}",fmt_count(k.blocked),fmt_count(k.working),fmt_count(k.done));
+    if k.stale>0{label+=&format!("S{}",fmt_count(k.stale));}
+    if errors>0{label+=&format!("E{}",fmt_count(errors));}
+    label}
+fn min_geometry(disp:&[Disp],cells:&[Checkin],now:i64,errors:usize,t:&Theme)
+    ->(usize,usize){
+    let mut cw=32usize.max(22+5*format!("{}",disp.len()).len());
+    for d in disp{if d.summary{
+        cw=cw.max(18+5*format!("{}",d.count).len());}}
+    let min_w=if t.header>0{6*header_label(cells,now,errors).len()+36}else{0};
+    (cw,min_w)}
+fn geometry(n:usize,t:&Theme,min_cw:usize,min_w:usize)->Geom{
+    let n=n.max(1);
+    let mut cols=t.cols;
+    if n>24{cols=cols.max((n+7)/8);}
+    // ch>=21: count/index digit row (y14..19) plus border never clips
+    let (mut cw,mut ch,gap,header)=(t.cw.max(min_cw),t.ch.max(21),t.gap,t.header);
+    let width=|cols:usize,cw:usize|cols*cw+(cols+1)*gap;
+    if width(cols,cw)<min_w{ // widen cells, keep the theme's column count
+        cw=((min_w-(cols+1)*gap)+cols-1)/cols;
+        cw=cw.max(min_cw);}
+    while width(cols,cw)>MAX_DIM&&cols>1&&width(cols-1,cw)>=min_w{cols-=1;}
+    if width(cols,cw)>MAX_DIM{
+        let fit=(MAX_DIM-(cols+1)*gap)/cols;
+        let exact=(min_w.saturating_sub((cols+1)*gap)+cols-1)/cols;
+        cw=fit.max(min_cw).max(exact);}
+    let rows=|cols:usize|(n+cols-1)/cols;
+    let height=|cols:usize,ch:usize|header+rows(cols)*ch+(rows(cols)+1)*gap;
+    while height(cols,ch)>MAX_DIM&&cols<64&&width(cols+1,cw)<=MAX_DIM{cols+=1;}
+    if height(cols,ch)>MAX_DIM{
+        ch=((MAX_DIM-header-(rows(cols)+1)*gap)/rows(cols)).max(21);}
+    Geom{cols,cw,ch,gap,header,width:width(cols,cw),
+        height:height(cols,ch)}}
+fn themed(t:&Theme,g:&Geom)->Theme{let mut t=t.clone();
+    t.cols=g.cols;t.cw=g.cw;t.ch=g.ch;t}
 fn order_sig(disp:&[Disp])->String{ // FNV-1a over display identity+count
     let mut h:u64=0xcbf29ce484222325;
     for d in disp{for b in format!("{}/{}:{};",d.c.agent,d.c.lane,d.count).bytes(){
         h^=b as u64;h=h.wrapping_mul(0x100000001b3);}}
     format!("fleet-order:{:016x}",h)}
+// Identity signature: geometry + cell identities, WITHOUT summary counts.
+// A different identity sequence means positions moved = compact. (Count
+// moves are caught separately by the triage signature: they compact too,
+// so frame 0 counts stay current.)
+fn cells_sig(disp:&[Disp],g:&Geom)->String{
+    let mut h:u64=0xcbf29ce484222325;
+    for b in format!("{}x{}x{}x{}x{};",g.cols,g.cw,g.ch,g.gap,g.header).bytes(){
+        h^=b as u64;h=h.wrapping_mul(0x100000001b3);}
+    for d in disp{for b in format!("{}/{};",d.c.agent,d.c.lane).bytes(){
+        h^=b as u64;h=h.wrapping_mul(0x100000001b3);}}
+    format!("fleet-cells:{:016x}",h)}
 #[derive(Default,Clone,Copy)]
 struct Counts{needs:usize,failed:usize,blocked:usize,working:usize,done:usize,stale:usize}
 fn counts(cells:&[Checkin],now:i64)->Counts{let mut k=Counts::default();
@@ -257,21 +404,26 @@ fn status_of(c:&Checkin,now:i64,t:&Theme)->(u8,char){
 }
 
 fn draw_glyph(px:&mut [u8],w:usize,ch2:char,ox:usize,oy:usize,scale:usize,color:u8){
-    let g=glyph(ch2);
+    let g=glyph(ch2); let h=if w>0{px.len()/w}else{0};
     for (ry,row) in g.iter().enumerate(){for rx in 0..5{
         if row>>(4-rx)&1==1{
             for dy in 0..scale{for dx in 0..scale{
-                px[(oy+ry*scale+dy)*w+(ox+rx*scale+dx)]=color;
+                let (x,y)=(ox+rx*scale+dx,oy+ry*scale+dy);
+                if x<w&&y<h{px[y*w+x]=color;}
             }}
         }
     }}
 }
+// Exact count at any scale, in the image itself: no K abbreviation
+// (1000 and 1999 must not both read "1K"), no clipped digit (D1000 must
+// not read D100). Geometry widens to fit; see min_geometry.
+fn fmt_count(n:usize)->String{format!("{}",n)}
 
 // One cell as CW x CH palette pixels. frame parity drives pulse/flash in full
 // render; append mode passes frame=0 (steady state, cleanup re-animates).
 fn cell_pixels(c:&Checkin,i:usize,now:i64,frame:usize,t:&Theme)->Vec<u8>{
-    cell_pixels_n(c,i,now,frame,t,1)}
-fn cell_pixels_n(c:&Checkin,i:usize,now:i64,frame:usize,t:&Theme,count:usize)->Vec<u8>{let (CW,CH)=(t.cw,t.ch);
+    cell_pixels_n(c,i,now,frame,t,1,false)}
+fn cell_pixels_n(c:&Checkin,i:usize,now:i64,frame:usize,t:&Theme,count:usize,summary:bool)->Vec<u8>{let (CW,CH)=(t.cw,t.ch);
     let (mut color,letter)=status_of(c,now,t);
     if c.status=="working"&&color==2&&frame%2==1{color=8;}
     let flash=(c.status=="needs_human")&&frame%2==1;
@@ -300,18 +452,27 @@ fn cell_pixels_n(c:&Checkin,i:usize,now:i64,frame:usize,t:&Theme,count:usize)->V
     if c.status=="failed"{for k in 0..5{ // X corners
         px[(3+k)*CW+CW-8+k]=ink;px[(3+k)*CW+CW-4-k]=ink;}}
     draw_glyph(&mut px,CW,letter,4,4,2,ink);
-    if count>1{ // collapsed summary: big count, e.g. D42
-        for (j,d) in format!("{}",count).chars().enumerate(){
-            if 16+j*8<CW-6{draw_glyph(&mut px,CW,d,15+j*8,4,2,ink);}}
+    if summary{ // collapsed summary: letter + exact count, e.g. D42 / D1234
+        let s=fmt_count(count);
+        // big digits only when they fit whole; else small digits on the
+        // index row (geometry guarantees the small form fits: min_cw)
+        if count<100&&15+(s.len()-1)*11+10<=CW{
+            for (j,d) in s.chars().enumerate(){
+                draw_glyph(&mut px,CW,d,15+j*11,4,2,ink);}
+        } else {
+            for (j,d) in s.chars().enumerate(){
+                draw_glyph(&mut px,CW,d,12+j*5,14,1,ink);}
+        }
     } else {
         for (j,d) in format!("{}",i+1).chars().enumerate(){
-            draw_glyph(&mut px,CW,d,16+j*5,14,1,ink);}
+            if 16+j*5+5<=CW{draw_glyph(&mut px,CW,d,16+j*5,14,1,ink);}}
     }
     // freshness ticks top-right under shape mark: 1 = >15m, 2 = >60m silent
     let ticks=if now-c.ts>3600{2}else if now-c.ts>900{1}else{0};
     for k in 0..ticks{for y in 12..15.min(CH-2){px[y*CW+CW-6-k*4]=ink;px[y*CW+CW-5-k*4]=ink;}}
-    let bar=(c.note.len()/4).min(CW-6);
-    for x in 0..bar{px[(CH-3)*CW+3+x]=ink;}
+    if !summary&&CH>=22{ // note bar only where it cannot merge digit row
+        let bar=(c.note.len()/4).min(CW-6);
+        for x in 0..bar{px[(CH-3)*CW+3+x]=ink;}}
     px
 }
 
@@ -325,6 +486,16 @@ fn header_state(cells:&[Checkin],now:i64,errors:usize)->(bool,bool){
     let amber=cells.iter().any(|c|c.status=="blocked"||(c.status=="working"&&now-c.ts>900))
         ||(newest>0&&now-newest>900);
     (red,amber)}
+// Triage signature baked into the GIF comments at full render. Append
+// micro-stacks only when the current signature matches frame 0's, so
+// frame 0 header counts + color are always current triage; any change
+// (green->amber, green->red, count move, stale crossing) compacts.
+fn triage_sig(cells:&[Checkin],now:i64,errors:usize)->String{
+    let k=counts(cells,now);
+    let (red,amber)=header_state(cells,now,errors);
+    format!("fleet-triage:!{}F{}B{}W{}D{}S{}E{}R{}A{}",
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,errors,
+        red as u8,amber as u8)}
 fn header_pixels(cells:&[Checkin],width:usize,now:i64,t:&Theme)->Vec<u8>{
     header_pixels_err(cells,width,now,t,0)}
 fn header_pixels_err(cells:&[Checkin],width:usize,now:i64,t:&Theme,errors:usize)->Vec<u8>{let HEADER=t.header;
@@ -333,22 +504,19 @@ fn header_pixels_err(cells:&[Checkin],width:usize,now:i64,t:&Theme,errors:usize)
     let ink=text_on(head,t);
     let mut px=vec![head;width*HEADER];
     if HEADER>=8{
-      // Actionable counts first, triage order: !needs Ffailed Bblocked Wworking Ddone
-      // (main four always shown incl. zeros; F/S/E only when present).
-      let k=counts(cells,now);
-      let mut label=format!("!{}",k.needs);
-      if k.failed>0{label+=&format!("F{}",k.failed);}
-      label+=&format!("B{}W{}D{}",k.blocked,k.working,k.done);
-      if k.stale>0{label+=&format!("S{}",k.stale);}
-      if errors>0{label+=&format!("E{}",errors);}
+      let label=header_label(cells,now,errors);
+      // freshness stamp HHMMZ (UTC, labelled Z) owns the right edge:
+      // counts shrink to scale 1 and stop before it, never overpaint it.
+      let stamp=format!("{:02}{:02}Z",(now.div_euclid(3600)).rem_euclid(24),(now.div_euclid(60)).rem_euclid(60));
+      let stamp_x=width.saturating_sub(stamp.len()*6+2);
       let scale=if HEADER>=12&&label.len()*12+38<=width{2}else{1};
       let adv=if scale==2{12}else{6};
       let mut x=3usize;
-      for ch in label.chars(){if x+3*scale<width{draw_glyph(&mut px,width,ch,x,2,scale,ink);}x+=adv;}
-      // freshness: render stamp HHMMZ bottom-right (UTC, labelled Z)
-      let stamp=format!("{:02}{:02}Z",(now.div_euclid(3600)).rem_euclid(24),(now.div_euclid(60)).rem_euclid(60));
+      for ch in label.chars(){
+        if x+5*scale<=stamp_x.saturating_sub(2){draw_glyph(&mut px,width,ch,x,2,scale,ink);}
+        x+=adv;}
       let sy=if HEADER>=12{4}else{2};
-      let mut x=width.saturating_sub(stamp.len()*6+2);
+      let mut x=stamp_x;
       for d in stamp.chars(){if x+5<width&&sy+5<=HEADER{draw_glyph(&mut px,width,d,x,sy,1,ink);}x+=6;}
     }
     px
@@ -370,6 +538,35 @@ fn write_frame(gif:&mut Vec<u8>,x:usize,y:usize,w:usize,h:usize,px:&[u8],disposa
     sub_blocks(gif,&lzw(px));
 }
 
+// Duplicate JSON keys anywhere in the row (incl. \u-escaped spellings and
+// nested objects shadowing a top-level field) make field extraction
+// ambiguous -- first-wins could render green over a second "needs_human".
+// Such rows are error rows (red), never silently first-wins. Escaped
+// quotes inside string values are respected, so a note quoting JSON is fine.
+fn has_dup_keys(line:&str)->bool{
+    let mut keys:Vec<String>=Vec::new();
+    let mut chars=line.chars().peekable();
+    while let Some(ch)=chars.next(){
+        if ch!='"'{continue;}
+        let mut tok=String::new();
+        while let Some(c)=chars.next(){
+            match c{
+                '"'=>break,
+                '\\'=>match chars.next(){
+                    Some('u')=>{let h:String=chars.by_ref().take(4).collect();
+                        tok.push(char::from_u32(
+                            u32::from_str_radix(&h,16).unwrap_or(0xfffd))
+                            .unwrap_or('\u{fffd}'));}
+                    Some('n')=>tok.push('\n'),Some('t')=>tok.push('\t'),
+                    Some('r')=>tok.push('\r'),
+                    Some(o)=>tok.push(o),None=>{}},
+                c=>tok.push(c)}}
+        let mut peek=chars.clone();
+        while matches!(peek.peek(),Some(c) if c.is_whitespace()){peek.next();}
+        if peek.peek()==Some(&':'){
+            if keys.contains(&tok){return true;}
+            keys.push(tok);}}
+    false}
 fn load_cells(in_path:&str)->Vec<Checkin>{load_cells_err(in_path).0}
 fn load_cells_err(in_path:&str)->(Vec<Checkin>,usize){
     let (text,mut errors)=match fs::read_to_string(in_path){
@@ -385,7 +582,7 @@ fn load_cells_err(in_path:&str)->(Vec<Checkin>,usize){
             seq:field(line,"seq").parse().unwrap_or(0)};
         let valid_id=|v:&str|!v.is_empty()&&v.len()<=128
             &&v.chars().all(|ch|ch.is_ascii_alphanumeric()||"._/-".contains(ch));
-        if !valid_id(&c.agent)||!valid_id(&c.lane)||c.ts<=0
+        if has_dup_keys(line)||!valid_id(&c.agent)||!valid_id(&c.lane)||c.ts<=0
             ||!matches!(c.status.as_str(),"working"|"done"|"blocked"|"needs_human"|"failed"){
             errors+=1;
             let key=format!("error/row{}",errors);
@@ -419,20 +616,34 @@ fn now_arg(s:Option<&String>)->i64{
 
 // Micro-stack append: header frame + changed-cell frame, disposal=1,
 // inserted before trailer. Returns false if full render is required.
-fn append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)->bool{let (COLS,CW,CH,GAP,HEADER)=(t.cols,t.cw,t.ch,t.gap,t.header);
+// Frame-0 honesty: micro-stack ONLY when triage (counts + header color)
+// is identical to frame 0's baked signature, so frame 0 triage is still
+// current; any triage change compacts and frame 0 becomes current.
+// At scale the changed lane may live inside a summary cell: repaint that
+// summary. Positions/geometry moved = compact. Growth is two partial
+// frames, bounded by the display cap, never by fleet size; compaction
+// rewrites the whole (cap-bounded) file instead of growing it.
+fn append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)->bool{
     let (cells,errors)=load_cells_err(in_path);
     let disp=display_cells(&cells,now);
-    if disp.iter().any(|d|d.count>1){return false;} // collapsed scale view: compaction re-sorts
-    let idx=match disp.iter().position(|d|d.c.agent==agent&&d.c.lane==lane){
+    let (min_cw,min_w)=min_geometry(&disp,&cells,now,errors,t);
+    let g=geometry(disp.len(),t,min_cw,min_w);
+    let tt=themed(t,&g);
+    let idx=match disp.iter().position(|d|
+        d.members.iter().any(|(a,l)|a==agent&&l==lane)){
         Some(i)=>i, None=>return false,
     };
     let mut gif=match fs::read(gif_path){Ok(g)=>g,Err(_)=>return false};
     if gif.len()<14||&gif[0..6]!=b"GIF89a"||*gif.last().unwrap()!=0x3B{return false;}
-    // Urgency order is baked into cell positions. If this check-in moved the
-    // lane (or any lane), partial frames would paint the wrong cells: compact.
-    let sig=order_sig(&disp);
-    if !gif.windows(sig.len()).any(|w|w==sig.as_bytes()){
+    // Urgency order is baked into cell positions. If this check-in moved
+    // any cell identity (or geometry), partials would paint wrong cells.
+    let csig=cells_sig(&disp,&g);
+    if !gif.windows(csig.len()).any(|w|w==csig.as_bytes()){
         eprintln!("append: triage order changed, full render (compaction)");
+        return false;}
+    let tsig=triage_sig(&cells,now,errors);
+    if !gif.windows(tsig.len()).any(|w|w==tsig.as_bytes()){
+        eprintln!("append: triage changed, full render (compaction) so frame 0 stays current");
         return false;}
     let max_bytes:usize=std::env::var("FLEET_COMPACT_BYTES").ok().and_then(|v|v.parse().ok()).unwrap_or(262144);
     let max_frames:usize=std::env::var("FLEET_COMPACT_FRAMES").ok().and_then(|v|v.parse().ok()).unwrap_or(128);
@@ -443,20 +654,29 @@ fn append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)
     if gif.len()<13+48||(0..15).any(|i|gif[13+i*3..16+i*3]!=t.palette[i]){return false;}
     let width=u16::from_le_bytes([gif[6],gif[7]]) as usize;
     let height=u16::from_le_bytes([gif[8],gif[9]]) as usize;
-    let x0=GAP+(idx%COLS)*(CW+GAP);
-    let y0=HEADER+GAP+(idx/COLS)*(CH+GAP);
-    if x0+CW>width||y0+CH>height{return false;}
+    if width!=g.width||height!=g.height{return false;}
+    // triage unchanged => summary counts unchanged too; repaint only the
+    // changed lane's cell (its summary cell when folded)
+    let paint:Vec<usize>=vec![idx];
     let before=gif.len();
     gif.pop(); // trailer
-    if HEADER>0{let head=header_pixels_err(&cells,width,now,t,errors);
-    write_frame(&mut gif,0,0,width,HEADER,&head,1,30);}
-    let cell=cell_pixels(&disp[idx].c,idx,now,0,t);
-    write_frame(&mut gif,x0,y0,CW,CH,&cell,1,30);
+    let mut added=0usize;
+    if g.header>0{let head=header_pixels_err(&cells,width,now,&tt,errors);
+        write_frame(&mut gif,0,0,width,g.header,&head,1,30);added+=1;}
+    for &i in &paint{
+        let x0=g.gap+(i%g.cols)*(g.cw+g.gap);
+        let y0=g.header+g.gap+(i/g.cols)*(g.ch+g.gap);
+        if x0+g.cw>width||y0+g.ch>height{return false;}
+        let cell=cell_pixels_n(&disp[i].c,i,now,0,&tt,disp[i].count,disp[i].summary);
+        write_frame(&mut gif,x0,y0,g.cw,g.ch,&cell,1,30);added+=1;}
     gif.push(0x3B);
     atomic_write(gif_path,&gif);
     let k=counts(&cells,now);
-    println!("append cell={} ({}/{}) at {},{} frames=+2 bytes_added={} total={} triage=!{} B{} W{} D{} S{}",
-        idx+1,agent,lane,x0,y0,gif.len()-before,gif.len(),k.needs,k.blocked,k.working,k.done,k.stale);
+    let x0=g.gap+(idx%g.cols)*(g.cw+g.gap);
+    let y0=g.header+g.gap+(idx/g.cols)*(g.ch+g.gap);
+    println!("append cell={} ({}/{}) at {},{} frames=+{} bytes_added={} total={} display={} triage=!{} F{} B{} W{} D{} S{}",
+        idx+1,agent,lane,x0,y0,added,gif.len()-before,gif.len(),disp.len(),
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale);
     true
 }
 
@@ -475,7 +695,7 @@ fn main(){
         let lane=args.get(5).map(|s|s.as_str()).unwrap_or("");
         let now=now_arg(args.get(6));
         if append_mode(in_path,gif_path,agent,lane,now,&theme){return;}
-        eprintln!("append: cell does not fit existing canvas, full render (compaction)");
+        eprintln!("append: full render (compaction)");
         // fall through to full render below with shifted args
         full_render(in_path,gif_path,now,&theme);
         return;
@@ -486,13 +706,16 @@ fn main(){
     full_render(in_path,out_path,now,&theme);
 }
 
-fn full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){let (COLS,CW,CH,GAP,HEADER)=(t.cols,t.cw,t.ch,t.gap,t.header);
+fn full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
     let (cells,errors)=load_cells_err(in_path);
     let disp=display_cells(&cells,now);
-    let n=disp.len().max(1);
-    let rows=(n+COLS-1)/COLS;
-    let width=COLS*CW+(COLS+1)*GAP;
-    let height=HEADER+rows*CH+(rows+1)*GAP;
+    let (min_cw,min_w)=min_geometry(&disp,&cells,now,errors,t);
+    let g=geometry(disp.len(),t,min_cw,min_w);
+    let tt=themed(t,&g);
+    let (COLS,CW,CH,GAP,HEADER)=(g.cols,g.cw,g.ch,g.gap,g.header);
+    let (width,height)=(g.width,g.height);
+    // geometry caps at MAX_DIM unless exact header counts need wider
+    // (counts are bounded by input lines, so this cannot wrap u16)
     let palette=t.palette;
     let (any_red,any_amber)=header_state(&cells,now,errors);
     let mut gif:Vec<u8>=Vec::new();
@@ -503,19 +726,22 @@ fn full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){let (COLS,CW,CH,GAP,
     for p in palette{gif.extend_from_slice(&p);}
     gif.extend_from_slice(&[0x21,0xFF,11]); gif.extend_from_slice(b"NETSCAPE2.0");
     gif.extend_from_slice(&[3,1,0,0,0]);
-    // order signature comment: append mode compacts if triage order moved
-    let sig=order_sig(&disp);
-    gif.extend_from_slice(&[0x21,0xFE,sig.len() as u8]);
-    gif.extend_from_slice(sig.as_bytes()); gif.push(0);
+    // signature comments: append micro-stacks only if cell identities,
+    // geometry AND triage (counts+header color) all match frame 0
+    for sig in [order_sig(&disp),cells_sig(&disp,&g),
+                triage_sig(&cells,now,errors)]{
+        gif.extend_from_slice(&[0x21,0xFE,sig.len() as u8]);
+        gif.extend_from_slice(sig.as_bytes()); gif.push(0);}
     // Frame 0 is the whole story (static thumbnail / animation off):
     // header counts + urgency-sorted cells, steady (no pulse/flash inversion),
-    // held longest. Later frames only reinforce (pulse/flash).
+    // held longest. Later frames only reinforce (pulse/flash). Append
+    // preserves this: same-triage micro-stack, triage change compacts.
     for frame in 0..4{
         let mut px=vec![0u8;width*height];
-        let head=header_pixels_err(&cells,width,now,t,errors);
+        let head=header_pixels_err(&cells,width,now,&tt,errors);
         px[..width*HEADER].copy_from_slice(&head);
         for (i,d) in disp.iter().enumerate(){
-            let cell=cell_pixels_n(&d.c,i,now,frame,t,d.count);
+            let cell=cell_pixels_n(&d.c,i,now,frame,&tt,d.count,d.summary);
             let x0=GAP+(i%COLS)*(CW+GAP); let y0=HEADER+GAP+(i/COLS)*(CH+GAP);
             for y in 0..CH{
                 px[(y0+y)*width+x0..(y0+y)*width+x0+CW]

@@ -41,6 +41,9 @@ try:
     # same-band update stays micro-append (order unchanged)
     delta = checkin("lane-1", "working", 1797523100)
     assert 0 < delta < 400, delta
+    # same-triage micro-append: frame 0 triage (red, counts) still current
+    _im=Image.open(gif); _im.seek(0)
+    assert _im.convert("RGB").getpixel((1,12))==(210,35,35)
     im = Image.open(gif)
     assert im.n_frames == 6, im.n_frames  # 4 full + header+cell
     for i in range(4, 6):
@@ -84,7 +87,73 @@ try:
                        capture_output=True, text=True).stdout
     assert "cells=40 display=11" in o and "triage=!2 F0 B3 W5 D30" in o, o
     assert "fleet/done done" in o and "x30" in o, o
+    # --- K1 counterexample: frame 0 must be CURRENT triage in the normal
+    # append path. Single lane, identity/order never moves, so only the
+    # triage signature can catch green->amber->red. Triage change must
+    # compact (frames back to 4, frame 0 recolored); same-triage append
+    # stays micro with frame 0 still accurate.
+    T=1797523038
+    def head0(g):
+        im=Image.open(g); im.seek(0)
+        return im.n_frames, im.convert("RGB").getpixel((1,12))
+    def app(lane,status,ts):
+        open(sjl,"a").write(json.dumps(
+            {"agent":"demo","lane":lane,"status":status,
+             "note":"synthetic","ts":ts})+"\n")
+        return subprocess.run([binp,"append",sjl,sgif,"demo",lane,str(ts)],
+                              check=True,capture_output=True,text=True)
+    open(sjl,"w").write(json.dumps(
+        {"agent":"demo","lane":"a","status":"working","note":"x","ts":T})+"\n")
+    subprocess.run([binp,sjl,sgif,str(T)],check=True,capture_output=True)
+    assert head0(sgif)==(4,(34,160,70)), head0(sgif)          # green
+    o=app("a","blocked",T+60)                                  # green->amber
+    assert o.stdout.startswith("cells="), o.stdout             # compaction
+    assert head0(sgif)==(4,(240,210,40)), head0(sgif)
+    o=app("a","needs_human",T+120)                             # amber->red
+    assert o.stdout.startswith("cells=") and "triage=!1" in o.stdout, o.stdout
+    assert head0(sgif)==(4,(210,35,35)), head0(sgif)
+    o=app("a","needs_human",T+180)                             # same triage
+    assert o.stdout.startswith("append "), o.stdout            # micro-stack
+    assert head0(sgif)==(6,(210,35,35)), head0(sgif)           # frame0 current
+    o=app("a","done",T+240)                                    # red->green
+    assert o.stdout.startswith("cells="), o.stdout
+    assert head0(sgif)==(4,(34,160,70)), head0(sgif)
+    # stale crossing, identity order unchanged (working before done):
+    # appending the done lane 1000s later makes the other lane stale S1;
+    # frame 0 must turn amber via compaction, not stay green.
+    open(sjl,"w").write("\n".join(json.dumps(r) for r in [
+        {"agent":"demo","lane":"a","status":"working","note":"x","ts":T},
+        {"agent":"demo","lane":"b","status":"done","note":"x","ts":T}])+"\n")
+    subprocess.run([binp,sjl,sgif,str(T)],check=True,capture_output=True)
+    assert head0(sgif)==(4,(34,160,70)), head0(sgif)
+    o=app("b","done",T+1000)
+    assert o.stdout.startswith("cells=") and "S1" in o.stdout, o.stdout
+    assert head0(sgif)==(4,(240,210,40)), head0(sgif)
+
+    # --- K9: duplicate-key rows render red, never first-wins green ------
+    for raw in (
+        '{"agent":"demo","lane":"a","status":"done","status":"needs_human",'
+        '"note":"x","ts":%d}' % T,
+        r'{"agent":"demo","lane":"a","status":"done","stat\u0075s":"needs_human",'
+        '"note":"x","ts":%d}' % T,
+        '{"meta":{"status":"done"},"agent":"demo","lane":"a",'
+        '"status":"needs_human","note":"x","ts":%d}' % T):
+        open(sjl,"w").write(raw+"\n")
+        o=subprocess.run([binp,sjl,sgif,str(T)],check=True,
+                         capture_output=True,text=True).stdout
+        assert "errors=1" in o and "red=true" in o, o
+        assert "error/row1 failed" in o, o
+        assert head0(sgif)[1]==(210,35,35), head0(sgif)
+    # a note merely quoting JSON (escaped quotes) is NOT a duplicate key
+    open(sjl,"w").write(json.dumps(
+        {"agent":"demo","lane":"a","status":"working",
+         "note":'x", "status": "done',"ts":T})+"\n")
+    o=subprocess.run([binp,sjl,sgif,str(T)],check=True,
+                     capture_output=True,text=True).stdout
+    assert "errors=0" in o and "red=false" in o, o
+    assert head0(sgif)[1]==(34,160,70), head0(sgif)
+
     print(f"test_grid PASS full {base}B; append delta {delta}B; triage sort/counts/first-frame; "
-          "disposal=1 partials; stall; needs_human")
+          "disposal=1 partials; stall; needs_human; K1 frame0-current; K9 dup-key red")
 finally:
     shutil.rmtree(d, ignore_errors=True)

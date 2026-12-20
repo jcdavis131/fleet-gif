@@ -10,4 +10,8 @@ python3 tests/test_grid.py
 python3 tests/test_theme.py
 python3 tests/test_panel.py
 python3 tests/test_gate.py
+python3 tests/test_command.py
+python3 tests/test_mobile_a11y.py
+python3 tests/test_scale_3sec.py
+python3 tests/test_install.py
 echo "ALL PASS"

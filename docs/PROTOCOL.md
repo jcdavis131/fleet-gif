@@ -32,7 +32,7 @@ escalations (`?` decision, `b` blocker it cannot clear, `f` fail).
 6. Needs human: escalates level by level to chief, who asks in
    words with a named default. Nobody below chief pings the human.
 
-## Status verbs (tracking only — does not dispatch/control agents)
+## Status verbs (state up; commands down are separate, below)
 
 | verb | char | meaning |
 |---|---|---|
@@ -88,6 +88,32 @@ F <owned files>  X <gates>  E <evidence path>
 G is outcome, not activity. M/K numeric or the lane does not run.
 Progress = metric movement; motion without metric = kill at rollup.
 
+## Command verbs (intent down, cooperative — v0.2)
+
+Check-ins report state up; `command.sh` carries intent down on the
+same append-only shape (`commands.jsonl`, monotonic `seq` under
+`flock`, expiry, idempotency keys). Verbs: `assign`, `ack`,
+`redirect`, `kill`, `poll`, `status` — full semantics in
+[docs/COMMANDS.md](COMMANDS.md). Rules that bind the protocol:
+
+- `kill` is a cooperative stop *request*, never a process kill. The
+  target polls, stops at a safe point, acks, and checks in
+  (`done` / "stopped per cmd <seq>"). A target that never polls is
+  never stopped; its silence renders stale — that is the escalation.
+- Poll is read-only and at-least-once: dedupe on `seq`/`id`, apply in
+  seq order (a later `kill`/`redirect` supersedes an earlier `assign`
+  by order, not deletion). Ack is the consume, target-only, and a
+  duplicate ack is idempotent.
+- Commands expire (`--ttl`, default 3600 s); an unacked expired
+  command is fail-visible via `status`, never silently extended.
+- Trusted single host, self-asserted identity, no shell execution
+  anywhere: a command note is inert data. Never wire a consumer that
+  executes note text; never put secrets in notes.
+
+Loop: `assign → poll → ack → checkin working → … → checkin done
+(name next)`; `redirect → ack → checkin <to-lane> working`;
+`kill → ack → stop → checkin done "stopped per cmd <seq>"`.
+
 ## Tooling
 
 ```sh
@@ -99,6 +125,13 @@ python3 micro.py rollup 1 working working done blocked
 MICRO=1 ./checkin.sh my-agent lane done "note"   # also prints micro code
 python3 codec.py chk agreement done 87 spec      # oa done 87 oc
 python3 codec.py task agreement agreement 85 85 spec
+./command.sh assign --from chief --agent worker-1 --lane ingest --note "read shard 3" --id job-42
+./command.sh poll --agent worker-1        # pending commands, seq order
+./command.sh ack --seq 1 --from worker-1  # consume (target only)
+./command.sh kill --from chief --agent worker-1 --lane ingest --note "superseded"
+./install.sh                              # one-command install (v0.2; --dry-run, --prefix DIR)
+python3 flowchart.py render spec.json board.gif --mobile   # <=480px vertical, large text
+python3 flowchart.py export spec.json board.png --mobile   # PNG + .alt.txt/.alt.json sidecars
 ```
 
 ## Brief snippet (paste into any worker brief)
@@ -113,7 +146,9 @@ no next = propose question lane. Escalate only ?/b/f.
 
 - Metric/ask slugs lose nuance by design; evidence lives in lane
   report files, micro only points at state.
-- Registry is a shared file: concurrent first-use can race;
-  pre-register lanes at dispatch.
+- Registry is a shared file: writes are locked + atomic, but
+  pre-register lanes at dispatch so encode never fails closed mid-run.
+- Command identity is self-asserted (trusted single host): ack-by-
+  target stops accidents, not adversaries. See docs/COMMANDS.md.
 - Kill: leads forwarding prose, or done lanes stop naming next,
   means the protocol is motion — chief audits rollup vs JSONL weekly.

@@ -1,0 +1,21 @@
+[package]
+name = "fleet-gif-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency Rust core for fleet-gif: model, GIF89a codec, triage, adaptive layout, renderer, opt-in stdin keyboard hook, JSONL ingest."
+
+# Zero dependencies by design. This section must stay empty; an acceptance
+# test (tests/acceptance.rs::zero_dependencies) fails if anything lands here.
+[dependencies]
+
+[lib]
+name = "fleet_gif_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fleet-gif-core"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

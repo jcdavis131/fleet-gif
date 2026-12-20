@@ -1,0 +1,14 @@
+{
+    "hooks": {
+        "SessionStart": [
+            {
+                "hooks": [
+                    {
+                        "command": "if [ -n \"$FLEET_LANE\" ]; then /path/to/fleet-gif/checkin.sh claude \"$FLEET_LANE\" working \"session started\"; fi",
+                        "type": "command"
+                    }
+                ]
+            }
+        ]
+    }
+}

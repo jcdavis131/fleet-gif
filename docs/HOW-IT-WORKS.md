@@ -28,17 +28,35 @@ architecture spec.json ──flowchart.py──▶ board.gif ──▶ human boa
 wire msg "cur done 87" ──stack_update──▶  +2 partial frames (~2 KB)
 ```
 
-Three layers, independently adoptable:
+Four layers, independently adoptable (v0.2):
 
 1. **Grid GIF** (`main.rs` + `checkin.sh`): one cell per lane,
-   glanceable triage, stall detection from check-in age.
+   glanceable triage (header counts, urgency sort, shape language),
+   stall detection from check-in age, 60-cell display cap at any
+   fleet size (tested to 1,000 lanes).
 2. **Flowchart board** (`flowchart.py`, `arch_fleet.py`): readable
    architecture cells (component / metric / gate) with the same
    partial-frame stacking, plus a sessions row (main chat always-on,
-   side chats, voice) so conversations are fleet cells too.
+   side chats, voice) so conversations are fleet cells too. Mobile
+   mode (≤480 px vertical, large text), static PNG + alt-text
+   sidecars, and reduced-motion single frame are first-class
+   (`docs/ACCESSIBILITY.md`).
 3. **Micro wire** (`micro.py`, `codec.py`): how agents talk to each
    other about the fleet without burning tokens — rollups and
    escalations instead of prose, done-must-name-next instead of idle.
+4. **Command verbs** (`command.py` + `command.sh`): cooperative
+   intent down (`assign`/`ack`/`redirect`/`kill`/`poll`/`status`) on
+   the same append-only JSONL shape. `kill` is a stop *request*,
+   never a process kill (`docs/COMMANDS.md`).
+
+Install is one command (`./install.sh`: macOS/Linux, no sudo,
+dependency checks, `flock` shim for macOS, `--dry-run`,
+`--prefix DIR`, idempotent, never overwrites fleet state). Adapter
+snippets for Claude Code / Codex / Hermes / Muse live in
+`docs/ADAPTERS.md` + `examples/adapters/`. The human 3-second
+comprehension test is **NOT YET RUN** — frame-0 triage is a design
+target with machine-proxy tests, not a human result
+(`docs/THREE-SECOND-TEST.md`).
 
 ## 2. Practical use
 
@@ -65,26 +83,49 @@ Rules that keep the SSOT honest (also in `SKILL.md`):
 - Never backdate, never check in for another agent, never append
   `working` without real progress since the last check-in.
 - Correct mistakes by appending a newer line; never edit the JSONL.
-- Note = one line, evidence or exact ask, no double quotes.
+- Note = one line, evidence or exact ask, ≤1024 chars (quotes and
+  backslashes are JSON-escaped by `checkin.sh`).
 - End of swarm: every lane terminal (`done`/`failed`/`needs_human`).
   Leftover `working` = unfinished business, named in the verdict.
 
 ### 2.2 Reading the grid
 
-- **Header bar**: green all clear · yellow blocked/stalled · red
-  needs-human/failed. Ticks in the header count cells.
+- **Frame 0 is the whole story**: held longest, steady (no
+  pulse/flash inversion), so a static thumbnail still triages.
+  Animation only reinforces.
+- **Header bar**: counts first (`!n` needs-human, `Fn` failed, `Bn`
+  blocked, `Wn` working, `Dn` done, `Sn` stale) plus a `HHMMZ`
+  freshness stamp. Green all clear · yellow blocked/stalled · red
+  needs-human/failed. Empty/missing/malformed/unknown/future/stale
+  input renders a red header + error cell, never green.
+- **Cells sort by urgency**, not activity:
+  `needs_human → failed → blocked → stale working → working → done`.
+  A check-in that moves a lane between bands compacts (full
+  re-sort); same-band updates stay micro-append.
+- **Shape, not just color**: needs-human = double frame + `!`
+  (waiting on *you*), blocked = pause bars + hatch (waiting on
+  someone else), failed = X, stale = dotted frame + `S`. Glyphs are
+  distinct per status in every theme (`dark|light|colorblind|
+  high-contrast`, `docs/THEMES.md`).
 - **Cell color**: green working (pulses in compacted render), blue
   done, orange blocked, red needs-human (flashes white), magenta
   failed, yellow `S` working-silent >15 min, magenta `S` >60 min,
   grey `S` unknown status (a data bug made visible).
-- **Letter** = status initial (W/D/B/N/F/S), **number** = lane index
-  in first-appearance order, **white bar** = note length (bytes/4,
-  capped). Full notes: `./fleet-gif checkins.jsonl fleet.gif` prints
-  the legend (`agent/lane status age=…s note`) on stdout.
+- **Letter** = status initial (W/D/B/N/F/S), **number** = cell
+  index, **white bar** = note length (bytes/4, capped), freshness
+  ticks = >15 / >60 min silent. Full notes:
+  `./fleet-gif checkins.jsonl fleet.gif` prints the legend
+  (`agent/lane status age=…s note`) on stdout.
+- **Scale**: display is hard-capped at 60 cells at any fleet size
+  (tested to 1,000 lanes). Past 24 lanes done collapses to one
+  summary; past the cap every band keeps individual cells
+  (oldest-first, urgency-weighted) plus one exact-count summary per
+  band — exceptions are grouped, never dropped.
 - **Playback is history**: stacked partial frames composite in
   order, so watching the loop replays the fleet evolving; the last
-  frame is current state. Compaction (`./update.sh`) collapses to
-  a 4-frame, 2-second loop with pulse/flash restored.
+  frame is current state. Compaction (`./update.sh`, or auto-compact
+  past 128 frames / 256 KB) collapses to a 4-frame loop with
+  pulse/flash restored.
 
 Conductor triage: red → surface the exact ask now. Magenta `S` →
 inspect/reassign/close, append `failed` or a new owner. Yellow `S`
@@ -115,7 +156,21 @@ semi-permanent side chats sit on the same board as the work.
 python3 flowchart.py render spec.json board.gif        # base / compaction
 python3 flowchart.py update spec.json board.gif "cur done 87"
 python3 flowchart.py demo                              # synthetic example
+python3 flowchart.py render spec.json board.gif --mobile --width 400   # phone-legible
+python3 flowchart.py export spec.json board.png --mobile   # PNG + .alt.txt/.alt.json
+python3 flowchart.py alt spec.json                     # triage-first alt text
+python3 flowchart.py render spec.json board.gif --reduced-motion --alt
 ```
+
+The shipped hero `assets/flowchart.gif` is the mobile render of
+`examples/flowchart.spec.json` (400×1372, ~40.7 KB, synthetic): the
+840-px desktop board scales to ~6 px text on a phone, so the hero
+ships at phone width with 13–18 px text instead. Alt text for it:
+"EXAMPLE PIPELINE architecture flowchart (synthetic), mobile board:
+triage header — 1 needs-human, 1 failed, 1 blocked, 5 working,
+5 done, health alert; stages SOURCE, CURATE, PUBLISH, SESSIONS,
+one cell per component with metric and gate." Full alt text:
+`python3 flowchart.py alt examples/flowchart.spec.json`.
 
 Each update stacks two partial frames (header rollup patch + changed
 cell) and records latest status/metric per wire in
@@ -162,7 +217,7 @@ history and the GIF can always be regenerated. There is deliberately
 (`while true; do ./update.sh; sleep 30; done`) but installing a
 persistent service is the operator's explicit decision, not a default.
 
-## 3. Fine mechanics — grid renderer (`main.rs`, 286 lines, zero crates)
+## 3. Fine mechanics — grid renderer (`main.rs`, ~670 lines, zero crates)
 
 Single-file Rust, std only. Two modes:
 
@@ -180,16 +235,19 @@ testable; default is system time.
   line with `field()`: find `"key"`, then `:`, then parse a quoted
   string (backslash escapes the next char) or a bare integer.
   This is **field extraction, not a JSON parser** — the documented
-  price of zero dependencies. Consequences: notes must not contain
-  unescaped quotes (`checkin.sh` rejects quotes/backslashes);
+  price of zero dependencies. Consequences: `checkin.sh`
+  JSON-escapes notes, so machine-written rows are safe;
   a hand-written line whose note contains the literal text `"ts":`
   before the real key would misparse. Machine-written lines (the
   normal path) are always in canonical key order and safe.
-- Latest line per `agent/lane` wins (`HashMap` insert), but cell
-  **order is first-appearance order** (a separate `order` vec), so
-  cells never move when a lane updates — spatial memory works.
-  There is no delete: retiring a lane means archiving the JSONL and
-  starting a new one (compaction from a pruned file also works).
+- Latest line per `agent/lane` wins (`HashMap` insert); display
+  order is **urgency-band order** (needs-human first, done last),
+  stable within a band, so problems surface at the top and
+  completions never bury them. There is no delete: retiring a lane
+  means archiving the JSONL and starting a new one (compaction from
+  a pruned file also works). Fail-visible: empty/missing/malformed/
+  unknown-status/future/stale (>1 h newest) input renders red +
+  error cell; green requires ≥1 valid recent row.
 - Empty agent+lane lines are skipped; unparseable `ts` becomes 0
   (which renders as maximally stalled — fail-visible, not silent).
 
@@ -215,19 +273,22 @@ or working-stale >900 s, else green; one white tick per cell.
 
 ### 3.3 Cell drawing: `cell_pixels`, `glyph`, `draw_glyph`
 
-Geometry constants: `COLS=4, CW=32, CH=24, GAP=2, HEADER=10`.
-Canvas width is fixed `4*32+5*2=138`; height grows by rows:
-`10 + rows*24 + (rows+1)*2` (12 lanes → 138×90; 13 → 138×116).
-Each cell is a 32×24 palette-index buffer: 1 px border (dark, or
-white when flashing), status fill, a 3×5 bitmap glyph for the status
-letter at scale 2 (10×10 px at offset 3,3), the 1-based cell number
-in scale-1 glyphs at (16,14), and the note-length bar
-`min(note.len()/4, 26)` white pixels on row `CH-3`. `note.len()` is
+Default geometry (theme-configurable, `theme.py`): grid layout
+`cols=6, cell_w=40, cell_h=28, gap=3, header_h=12`, so 12 lanes
+render 170×94. Display is hard-capped at `DISPLAY_CAP=60` cells
+however many lanes exist: past 24 lanes done collapses to one
+summary cell; past the cap each band keeps individual cells plus
+one exact-count summary (`D42`-style letter+count, compact K form
+above 999), so append bytes stay bounded (<900 B test-asserted at
+150 and 1,000 lanes) instead of growing with fleet size.
+Each cell is a palette-index buffer: border (dark, or white when
+flashing), status fill, shape marks (double frame + `!` for
+needs-human, pause bars for blocked, X for failed, dotted frame
+for stale), a 3×5 bitmap glyph for the status letter at scale 2,
+the cell number (or summary count), freshness ticks, and the
+note-length bar `min(note.len()/4, cell_w-6)`. `note.len()` is
 **bytes**, so non-ASCII notes bar longer — cosmetic only.
-Glyphs are hand-drawn 5-row bitmasks for W/D/B/N/F/S and digits;
-unknown chars draw blank. Numbers fit to 999 (3 digits end at
-x=30); a 1000th cell would draw into the border/next row — the
-documented lane ceiling, far above the ~40-lane readability limit.
+Glyphs are hand-drawn 5-row bitmasks; unknown chars draw blank.
 Frame parity drives animation in full render: working cells pulse
 green→light-green on odd frames; needs-human cells flash
 white-fill/red-glyph. Append mode always passes `frame=0` (steady
@@ -284,10 +345,12 @@ The encoder is hand-written GIF89a, no image crate:
    write the whole file back; print
    `append cell=N (agent/lane) at x,y frames=+2 bytes_added=B total=T`.
 
-Measured (2026-12-17, synthetic 12-lane fleet, 20 appends):
-**~356–380 B added per same-band check-in** (triage-count header + cell after
-LZW), median process wall ~8 ms; full render 5,853 B / ~23 ms
-median over 20 runs (process spawn dominates; CPU is ~ms). The file
+Measured: **+357 B median (353–362 B) per same-band check-in**
+(2026-12-19, synthetic 12-lane fleet, 30 appends; triage-count
+header + cell after LZW); full render 5,457 B (170×94). Wall times
+in `docs/BENCHMARKS.md` are dated 2026-12-17 (quiet host); the
+2026-12-19 host was under heavy parallel load, so bytes were
+re-measured and times were not. The file
 is rewritten whole each append (read-modify-write), so append cost
 grows with stack size in I/O even though bytes added are constant —
 another reason to compact periodically. Only header + changed cell
@@ -298,27 +361,44 @@ yellow. That asymmetry is the main freshness limit of append mode.
 
 ### 3.6 `checkin.sh` / `update.sh`
 
-`checkin.sh` is POSIX sh: optional `--micro` decode (via `micro.py`,
-note fields joined with `_` then restored to spaces — notes with
-literal underscores survive, spaces in metric/ask don't, by design);
-status whitelist and agent/lane charset `[A-Za-z0-9._/-]` and
-note quote/backslash rejection (exit 2, nothing appended — verified);
-`flock` on `.fleet-gif.lock` (10 s timeout, exit 3) serializing the
-JSONL append + GIF read-modify-write so concurrent agents can't
-lose frames (without `flock`, e.g. stock macOS, serialize through
-the conductor); `printf` append with `date +%s`; build renderer if
+`checkin.sh` is POSIX sh (~86 lines): optional `--micro` decode
+(via `micro.py`); status whitelist, agent/lane charset
+`[A-Za-z0-9._/-]` ≤64 chars, no `..`, note ≤1024 chars (exit 2,
+nothing appended); `flock` on `.fleet-gif.lock` (10 s timeout)
+serializing the JSONL append + GIF read-modify-write so concurrent
+agents can't lose frames. Lock timeout or missing `flock` **spools**
+the row to `checkins.spool.jsonl` (exit 3, never dropped; macOS
+gets a python3 `fcntl` shim from `install.sh`); the next successful
+check-in drains the spool first, seqs in spool order. The append
+itself is a `python3` heredoc: monotonic `seq` under the lock,
+JSON-escaped note, `fsync` before the render. Build renderer if
 missing/stale (`rustc` from PATH or `~/.cargo/bin`); optional
-`MICRO=1` echo of the micro code; `ARCH=1` board instead of grid;
-`exec` the append. End-to-end measured: **6.6 ms median, 8.6 ms p90**
-over 30 check-ins on an 8-lane fleet, +~360 B GIF each.
-`update.sh` is build-if-needed + full render (compaction).
+`MICRO=1` echo of the micro code; `ARCH=1` board instead of grid.
+Render failure leaves the row saved, debt in `.render-spool`,
+exit 4. End-to-end wall time: 6.6 ms median / 8.6 ms p90 measured
+2026-12-17, **before** the python-append design — a floor, not a
+current claim (see `docs/BENCHMARKS.md`); GIF growth +357 B median
+re-measured 2026-12-19. `update.sh` is build-if-needed + full
+render (compaction). Auto-compact: grid append >128 frames or
+>256 KB, flowchart stack >64 or >1 MB (`FLEET_COMPACT_FRAMES` /
+`FLEET_COMPACT_BYTES`) triggers a full render instead.
 
-## 4. Fine mechanics — flowchart board (`flowchart.py`, 240 lines)
+## 4. Fine mechanics — flowchart board (`flowchart.py`, ~1,000 lines)
 
-Python + Pillow. Layout constants: cell 176×54, gap 8, stage-label
-gutter 96, header 38. Canvas width from the widest stage, height
-from stage count + sessions row + footer. The 40-cell example board
-is 840×686; the shipped synthetic example is 840×314.
+Python + Pillow. Desktop layout (theme-configurable): cell 176×54,
+gap 8, stage-label gutter 96, header 38. Canvas width from the
+widest stage, height from stage count + sessions row + footer. The
+40-cell board measured in BENCHMARKS is 840×686; the shipped
+synthetic example is 840×314 desktop, 400×1372 mobile (the hero).
+Mobile mode: one full-width cell per row, width 280–480 px (fails
+loudly outside), fonts 13–18 px, full-word triage header that wraps
+instead of abbreviating, full status word per cell; mode is
+remembered in the state sidecar so updates stay mobile. Static
+export writes PNG + `.alt.txt` + `.alt.json` (alt also in the PNG
+`Description` chunk; sidecars rewritten on every update).
+Reduced-motion renders exactly one steady frame forever; updates
+re-render instead of stacking, and the alt text rides in a GIF
+comment. Details: `docs/ACCESSIBILITY.md`.
 
 - `rows_of` appends `sessions` as a final `SESSIONS` row — main/side
   chats are ordinary cells, addressable by wire like any component.
@@ -345,10 +425,10 @@ is 840×686; the shipped synthetic example is 840×314.
   the **base frame's palette** (so partials composite without color
   shift; new colors snap to nearest of 128), encode as partial
   frames, splice before the trailer byte (asserted `;`).
-  - The header partial is only the **right 240 px rollup patch**,
-    not the full strip — title and left header color do not update
-    in a stack (known limit; compaction fixes). The patch does carry
-    the new header color in its region.
+  - On desktop the header partial is the rollup patch, not the
+    full strip — title does not update in a stack (known limit;
+    compaction fixes). On mobile the header patch is full-width, so
+    a status change repaints the whole triage header.
   - Partial frame bytes are hand-assembled (`_partial_frame`):
     GCE `21 F9 04 04` (disposal=1 packed as `1<<2`), delay 60 cs,
     image descriptor with left/top, LZW min code 8, sub-blocks.
@@ -360,17 +440,17 @@ is 840×686; the shipped synthetic example is 840×314.
     `parse_wire` → `SystemExit` with the grammar. Wire grammar:
     `<wire> <working|done|blocked|fail|failed|?> [metric words…]`,
     `?`→needs_human.
-- Measured (2026-12-17, 40-cell 840×686 board): base 76,156 B,
-  render ~463 ms median; stacked updates **2,095 / 2,127 / 2,249 B**
-  at 32–93 ms — ~36× fewer bytes than rewriting the base. Readable
-  text cells cost ~10× the 200 B grid cell: grid for machine wire,
-  flowchart for the human board. State sidecar writes are
-  non-atomic and unlocked; concurrent updates to the same board can
-  race (serialize through the conductor, same as check-ins without
-  flock).
+- Measured: 40-cell 840×686 board base 76,156 B, stacked updates
+  2,095–2,249 B (2026-12-17); shipped 13-cell example base 28,195 B
+  desktop / ~40.7 KB mobile hero, updates +2,346/+2,368/+2,652 B
+  (2026-12-19). Readable text cells cost ~7× the ~357 B grid
+  append: grid for machine wire, flowchart for the human board.
+  Writes are tmp+rename atomic under a lock file; serialize
+  concurrent updates to the same board through the conductor
+  anyway.
 
-`arch_fleet.py` (177 lines) shares the palette/layout language
-(cell 176×58) but binds cells to check-in lanes: `latest_checkins`
+`arch_fleet.py` (~730 lines) shares the palette/layout language
+but binds cells to check-in lanes: `latest_checkins`
 (real JSON parser here), `resolved_cells` applies live status unless
 `health_override`, two-frame full render with pulse (working cells
 dim to 82% on frame 0) and flash (needs-human white on frame 1),
@@ -381,7 +461,7 @@ row only. Map/checkins paths overridable via `FLEET_ARCH_MAP` /
 
 ## 5. Fine mechanics — micro wire (`micro.py`, `codec.py`)
 
-### 5.1 v1 byte-minimal (`micro.py`, 160 lines, stdlib)
+### 5.1 v1 byte-minimal (`micro.py`, ~186 lines, stdlib)
 
 Grammar: `<level><status>:<lane>[=<metric>][><next>][!<ask>]`,
 rollup `<level>:<n>w<n>d<n>b<n>f<n>?`, escalation prefix `^<target>`.
@@ -392,10 +472,10 @@ from a pre-registered JSON registry (`micro-lanes.json`, capacity
 `micro.py register <lane>` — encode/decode never invent or reassign
 codes, unknown lane/code fails closed). Example codes prefer initials
 (`agreement`→`oa`
-in the original registry because `ag` was taken; assignment is
-first-come and then stable). Registry writes are non-atomic and
-unlocked — pre-register lanes at dispatch to avoid concurrent
-first-use races. `decode` is regex-based (`MSG`/`ROLL`); rollup vs
+in the example registry; assignment is first-come and then stable).
+Registry writes are locked + atomic (tmp+fsync+rename); still
+pre-register lanes at dispatch so encode never fails closed
+mid-run. A missing/corrupt/duplicate-code registry fails closed. `decode` is regex-based (`MSG`/`ROLL`); rollup vs
 check-in disambiguation: a message matching the rollup pattern and
 not the message pattern is a rollup. Emoji exists only in
 `display()` output. Escalation encoding replaces the level digit
@@ -423,9 +503,9 @@ import time (missing dict = import failure, by design: fail loud).
 
 ## 6. Benchmarks and kill criteria
 
-Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Headlines,
-all 2026-12-17, real check-in corpora (aggregate only; raw logs are
-not shipped):
+Full tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Headlines
+(real check-in corpora aggregate only, raw logs not shipped; byte
+counts re-measured 2026-12-19, wall times dated 2026-12-17):
 
 - **Tokens** (n=101, cl100k proxy): JSONL 40.6 tok/msg, English
   19.1, emoji+lane 7.1, v1 micro 4.0, v2 bare 2.1 lossy / **~5 realistic** (~8× vs
@@ -434,21 +514,30 @@ not shipped):
   v1 5.0, v2 8.6, emoji 18.9. (Token column in that rerun is a
   chars/4 estimate because tiktoken was absent — labelled as such;
   do not quote it as token truth.)
-- **GIF overhead**: check-in 6.6 ms median end-to-end, +200 B;
-  grid append 203–209 B vs 5,853 B full rewrite; flowchart update
-  ~2.1 KB vs 76 KB base. Idle drain is zero: no daemon/network.
+- **GIF overhead**: grid append +357 B median vs 5,457 B full
+  rewrite (12 lanes); flowchart update ~2.1–2.7 KB vs base; binary
+  512,360 B stripped. Idle drain is zero: no daemon/network.
+  Check-in wall time 6.6 ms median is the dated 2026-12-17 floor
+  (pre-python-append); re-measure on a quiet host.
+- **Equivalence caveat**: the token ratios compare different
+  payloads (JSONL carries agent/note/ts/seq; v2 realistic carries
+  lane/status/metric/next). ~5 tok is the cost *if* that is the
+  message agents need — not compression of the same check-in.
+  `bench_tokens.py` pins this down reproducibly: seeded corpus,
+  corpus + bench hashes (metric/next/registry/forms), pinned
+  registry isolated from ambient `FLEET_LANES`.
 - **Versus prose**: a prose status message costs ~71 B / ~19 tokens
   *and leaves no queryable state*; the JSONL line costs more bytes
   once (audit truth) while the wire message agents actually exchange
-  costs ~5 tokens realistic, and the human reads a 200 B GIF delta instead of
-  a paragraph. Overhead is below the prose baseline on every axis
-  except raw disk bytes, where append-only history is the point.
+  costs ~5 tokens realistic, and the human reads a ~357 B GIF delta
+  instead of a paragraph.
 
 Kill criteria — if any trips in real use, park the tool and say so:
-append >300 B or >50 ms median; flowchart update >5% of base bytes;
-<80% of lanes checking in at start+terminal over one week; done
-lanes stop naming next; leads forward prose instead of rollups;
-conductor still needs chat archaeology to triage.
+append >450 B at ≤24 lanes (scale bound <900 B) or >50 ms median on
+a quiet host; flowchart update >5% of base bytes; <80% of lanes
+checking in at start+terminal over one week; done lanes stop naming
+next; leads forward prose instead of rollups; conductor still needs
+chat archaeology to triage.
 
 ## 7. Known defects and limits (consolidated)
 
@@ -459,10 +548,15 @@ conductor still needs chat archaeology to triage.
 3. Untouched cells' stall colors lag in append mode; header is
    always current (§3.5). Stack playback lengthens with check-ins.
 4. No lane deletion/rename; archive-and-restart is the lifecycle.
-5. Grid ceiling ~40 readable lanes, 999 numbered; fixed 4 columns.
-6. Flowchart: header title/left color don't restack; 128-color
-   palette snap; silent text truncation; duplicate wires overwrite;
-   sidecar/registry writes non-atomic and unlocked.
+5. Grid display caps at 60 cells: past that, bands summarize with
+   exact counts — individual exception identity beyond the cap is
+   in the JSONL/stdout legend, not the picture. Summary counts use
+   compact K form above 999.
+6. Flowchart: desktop header title doesn't restack; palette snap
+   to the base frame's colors; text truncates with ellipsis
+   (pixel-fitted, never overlapping); duplicate wires are a spec
+   error. Mobile boards are tall (13 cells ≈ 1,372 px) — the alt
+   text attention section is the short version.
 7. `codec.py` task decode splits on standalone M/K/N; dictionary
    drift needs corpus-frequency discipline (≥20) or words stay whole.
 8. Fonts: flowchart/arch renderers look for DejaVu in common paths
@@ -472,19 +566,31 @@ conductor still needs chat archaeology to triage.
    Rust binary itself is portable. Untested on Windows — labelled.
 10. Adoption is the real risk: a tracker nobody feeds lies by
     omission. The kill criterion (§6) exists for exactly this.
+11. Commands: self-asserted identity on a trusted single host; a
+    target that never polls is never stopped (silence → stale is
+    the escalation). No auth/signatures; notes are inert data.
+12. Human 3-second comprehension: NOT YET RUN. Proxy tests assert
+    preconditions only (`docs/THREE-SECOND-TEST.md`).
 
 ## 8. File-by-file map
 
-| file | lines | role |
+| file | lines* | role |
 |---|---|---|
-| `main.rs` | 286 | grid renderer: load, status/stall, glyphs, GIF+LZW, append, full render |
-| `checkin.sh` | ~40 | validate, lock, append JSONL, build-if-needed, append frames |
-| `update.sh` | 7 | compaction |
-| `flowchart.py` | 240 | spec→board, stacking, wire parse, demo |
-| `arch_fleet.py` | 177 | lane-bound pipeline board, live status, wire update |
-| `micro.py` | 160 | v1 grammar, registry, rollup, display |
-| `codec.py` | 104 | v2 wire, task grammar, dictionary |
-| `bench_tokens.py` | ~55 | bytes/tokens benchmark, labelled proxy/estimate |
-| `tests/` | 4 files | hermetic: grid append/disposal/stall/alias, micro, codec, flowchart |
-| `examples/` | 3 files | synthetic check-ins, flowchart spec, arch map |
-| `SKILL.md` | — | agent skill: when to check in, never fake freshness, triage |
+| `main.rs` | ~674 | grid renderer: load, urgency sort, scale cap, shapes, GIF+LZW, append, full render |
+| `checkin.sh` | ~86 | validate, lock/spool, append JSONL (seq, fsync), build-if-needed, append frames |
+| `update.sh` | ~12 | compaction |
+| `command.py` / `command.sh` | ~400 / 6 | cooperative command verbs: assign/ack/redirect/kill/poll/status |
+| `install.sh` | ~266 | one-command install: checks, flock shim, seed registry, smoke test |
+| `flowchart.py` | ~1,018 | spec→board, stacking, mobile, alt export, reduced motion, demo |
+| `arch_fleet.py` | ~727 | lane-bound pipeline board, live status, wire update, mobile/alt |
+| `micro.py` | ~186 | v1 grammar, registry, rollup, display |
+| `codec.py` | ~104 | v2 wire, task grammar, dictionary |
+| `theme.py` | ~109 | theme presets + layout, shared by grid/board |
+| `bench_tokens.py` | ~289 | reproducible bytes/tokens benchmark (seeded corpus, bench hash) |
+| `tests/` | 11 files | hermetic: grid, micro, codec, flowchart, theme, panel, gate, command, mobile/a11y, scale/3-sec proxy, install |
+| `examples/` | 6 + adapters/ | synthetic check-ins, flowchart spec, arch map, lane registry, theme; adapter snippets |
+| `assets/` | demo.gif + flowchart.gif | synthetic heroes: grid demo; mobile flowchart board |
+| `SKILL.md` | — | agent skill: when to check in, commands, never fake freshness, triage |
+
+*Line counts as of 2026-12-19 (v0.2 working tree); they drift —
+`wc -l` is the authority.
