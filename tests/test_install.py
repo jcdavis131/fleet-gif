@@ -188,7 +188,7 @@ try:
         os.chmod(os.path.join(upd_prefix, "fleet-gif"), 0o755)
         tools = os.path.join(tmp, "tools"); os.makedirs(tools)
         for tool in ("dirname", "mktemp", "cmp", "mv", "rm", "chmod", "strip",
-                     "python3", "sh", "cc", "gcc", "ld"):  # rustc needs a linker
+                     "python3", "sh", "cc", "gcc", "ld", "rustc", "sed", "head", "wc", "tr", "cat", "mkdir", "cp", "ln", "basename", "uname"):  # rustc needs a linker
             src_tool = shutil.which(tool)
             if src_tool:
                 os.symlink(src_tool, os.path.join(tools, tool))
