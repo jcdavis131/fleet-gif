@@ -5,8 +5,6 @@
 //! the decoder is additionally exercised against `assets/demo.gif`,
 //! which this crate did not produce.
 
-use std::collections::HashMap;
-
 /// Minimum code size for our 16-color palette.
 pub const MIN_CODE_SIZE: u8 = 4;
 const MAX_CODE: u16 = 4096;
@@ -65,7 +63,12 @@ pub fn encode(pixels: &[u8], min_code_size: u8) -> Vec<u8> {
     let clear: u16 = 1 << min;
     let eoi: u16 = clear + 1;
     let mut w = BitWriter::new();
-    let mut dict: HashMap<(u16, u8), u16> = HashMap::new();
+    // Stack-allocated open-addressing dictionary (doc spec steal):
+    // composite key (prefix<<8)|byte, no heap, no HashMap hashing cost.
+    // 8192 slots > 4096 max codes, load factor stays under 1/2.
+    const HASH_SIZE: usize = 8192;
+    let mut keys = [-1i32; HASH_SIZE];
+    let mut vals = [0u16; HASH_SIZE];
     let mut next: u16 = eoi + 1;
     let mut size: u32 = min + 1;
     w.write(clear, size);
@@ -75,12 +78,18 @@ pub fn encode(pixels: &[u8], min_code_size: u8) -> Vec<u8> {
     }
     let mut prefix: u16 = pixels[0] as u16;
     for &k in &pixels[1..] {
-        if let Some(&code) = dict.get(&(prefix, k)) {
-            prefix = code;
+        let key = ((prefix as i32) << 8) | k as i32;
+        let mut slot = ((key as usize) ^ ((key as usize) >> 5)) & (HASH_SIZE - 1);
+        while keys[slot] != -1 && keys[slot] != key {
+            slot = (slot + 1) & (HASH_SIZE - 1);
+        }
+        if keys[slot] == key {
+            prefix = vals[slot];
         } else {
             w.write(prefix, size);
             if next < MAX_CODE {
-                dict.insert((prefix, k), next);
+                keys[slot] = key;
+                vals[slot] = next;
                 next += 1;
                 // The decoder lags the encoder by one dictionary entry,
                 // so the code size grows one entry early.
@@ -89,7 +98,7 @@ pub fn encode(pixels: &[u8], min_code_size: u8) -> Vec<u8> {
                 }
             } else {
                 w.write(clear, size);
-                dict.clear();
+                keys = [-1i32; HASH_SIZE];
                 next = eoi + 1;
                 size = min + 1;
             }

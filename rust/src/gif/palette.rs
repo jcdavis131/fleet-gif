@@ -67,3 +67,122 @@ pub fn text_on(fill: u8) -> u8 {
         INK
     }
 }
+
+/// Generic bounded palette (doc spec steal): 16/32/64 entries,
+/// power-of-two padded, nearest-colour matching. The fixed 16-colour
+/// [`PALETTE`] remains the fleet default (delta/micro-append parity);
+/// this serves embedders rendering arbitrary RGB into a GIF table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Palette {
+    pub colors: Vec<[u8; 3]>,
+    pub transparent_index: u8,
+    pub size_power: u8,
+}
+
+impl Palette {
+    pub fn from_colors(mut colors: Vec<[u8; 3]>, transparent_index: u8) -> Result<Self, String> {
+        if colors.is_empty() {
+            return Err("palette must not be empty".into());
+        }
+        let target = match colors.len() {
+            1..=16 => 16,
+            17..=32 => 32,
+            33..=64 => 64,
+            n => return Err(format!("palette size {n} exceeds maximum 64")),
+        };
+        if transparent_index as usize >= target {
+            return Err(format!(
+                "transparent index {transparent_index} out of bounds for {target}"
+            ));
+        }
+        colors.resize(target, [0, 0, 0]);
+        let size_power = match target {
+            16 => 4,
+            32 => 5,
+            _ => 6,
+        };
+        Ok(Self {
+            colors,
+            transparent_index,
+            size_power,
+        })
+    }
+    #[inline]
+    pub fn min_code_size(&self) -> u8 {
+        self.size_power
+    }
+    #[inline]
+    pub fn gct_size_field(&self) -> u8 {
+        (self.size_power - 1) & 0x07
+    }
+    pub fn global_color_table_bytes(&self) -> Vec<u8> {
+        self.colors.iter().flat_map(|c| *c).collect()
+    }
+    /// Nearest index by squared Euclidean RGB distance, skipping the
+    /// transparent slot (a real pixel must never quantise to invisible).
+    pub fn nearest_index(&self, rgb: [u8; 3]) -> u8 {
+        let mut best = if self.transparent_index == 0 { 1 } else { 0 };
+        let mut min = u32::MAX;
+        for (i, c) in self.colors.iter().enumerate() {
+            if i as u8 == self.transparent_index {
+                continue;
+            }
+            let d = |a: u8, b: u8| {
+                let x = a as i32 - b as i32;
+                (x * x) as u32
+            };
+            let dist = d(rgb[0], c[0]) + d(rgb[1], c[1]) + d(rgb[2], c[2]);
+            if dist < min {
+                min = dist;
+                best = i as u8;
+                if dist == 0 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+    /// Doc's 32-colour dark palette. Typo fixed: `[1da, 54, 44]` is not
+    /// Rust; critical red is `[218, 54, 44]` (#da362c).
+    pub fn default_dark_32() -> Self {
+        let colors: Vec<[u8; 3]> = vec![
+            [0, 0, 0],
+            [13, 17, 23],
+            [22, 27, 34],
+            [48, 54, 61],
+            [230, 237, 243],
+            [139, 148, 158],
+            [63, 185, 80],
+            [25, 68, 37],
+            [248, 81, 73],
+            [219, 97, 162],
+            [210, 153, 34],
+            [110, 118, 129],
+            [88, 166, 255],
+            [18, 22, 29],
+            [255, 211, 61],
+            [88, 96, 105],
+            [31, 111, 235],
+            [56, 139, 253],
+            [163, 113, 247],
+            [187, 128, 255],
+            [240, 136, 62],
+            [46, 160, 67],
+            [33, 38, 45],
+            [110, 64, 201],
+            [158, 106, 3],
+            [218, 54, 44],
+            [38, 44, 54],
+            [126, 231, 135],
+            [255, 166, 87],
+            [201, 209, 217],
+            [1, 4, 9],
+            [255, 255, 255],
+        ];
+        Self {
+            colors,
+            transparent_index: 0,
+            size_power: 5,
+        }
+    }
+}

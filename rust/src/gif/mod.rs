@@ -13,8 +13,10 @@ pub mod frame;
 pub mod lzw;
 pub mod palette;
 
-pub use frame::{delta_frames, dirty_components, dirty_rect, Frame, Rect, DISPOSAL_KEEP};
-pub use palette::PALETTE;
+pub use frame::{
+    delta_frames, delta_frames_palette, dirty_components, dirty_rect, Frame, Rect, DISPOSAL_KEEP,
+};
+pub use palette::{Palette, PALETTE};
 
 /// Decoder caps: pixels per canvas/frame, frames per file, and total
 /// retained composited-canvas bytes across frames.
@@ -63,6 +65,44 @@ pub fn try_encode_animation(
         frame::write_frame(&mut out, &f);
     }
     out.push(0x3b); // trailer
+    Ok(out)
+}
+
+/// Encode with a generic 16/32/64-entry [`Palette`] (doc spec steal).
+/// Same delta/disposal=1/transparent-unchanged rules; indices must fit
+/// the palette. The fixed 16-colour path stays the fleet default.
+pub fn try_encode_animation_palette(
+    canvases: &[Vec<u8>],
+    w: usize,
+    h: usize,
+    delays_cs: &[u16],
+    palette: &Palette,
+) -> Result<Vec<u8>, GifError> {
+    if canvases.is_empty() || w == 0 || h == 0 || w > u16::MAX as usize || h > u16::MAX as usize {
+        return Err(GifError::BadDimensions { w, h });
+    }
+    let pixels = w.checked_mul(h).ok_or(GifError::BadDimensions { w, h })?;
+    for c in canvases {
+        if c.len() != pixels {
+            return Err(GifError::BadDimensions { w, h });
+        }
+        if let Some(&bad) = c.iter().find(|&&px| px as usize >= palette.colors.len()) {
+            return Err(GifError::BadIndex(bad));
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.extend_from_slice(&[0xf0 | palette.gct_size_field(), 0x00, 0x00]);
+    out.extend_from_slice(&palette.global_color_table_bytes());
+    out.extend_from_slice(&[0x21, 0xff, 0x0b]);
+    out.extend_from_slice(b"NETSCAPE2.0");
+    out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+    for f in delta_frames_palette(canvases, w, h, delays_cs, palette.colors.len()) {
+        frame::write_frame_min(&mut out, &f, palette.min_code_size());
+    }
+    out.push(0x3b);
     Ok(out)
 }
 

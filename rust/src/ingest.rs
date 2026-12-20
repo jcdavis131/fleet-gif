@@ -345,15 +345,68 @@ pub fn parse_line(line: &str, ord: u64) -> Option<Lane> {
         Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
         _ => None,
     };
-    let agent = req_str("agent")?;
-    let lane = req_str("lane")?;
-    let status = req_str("status")?;
-    let note = match top(&fields, "note") {
-        None => String::new(),
-        Some(Value::Str(s)) => s.clone(),
+    // Doc-schema aliases (steal): agent_id/role/task/alert/progress/
+    // parent_id/updated_at and running/waiting/idle/stale statuses map
+    // onto the canonical model. Both spellings at once is ambiguous:
+    // malformed, fail-visible, never first/last-wins.
+    let aliased = |a: &str, b: &str| -> Option<Option<String>> {
+        match (top(&fields, a), top(&fields, b)) {
+            (Some(_), Some(_)) => None,
+            (Some(Value::Str(s)), None) | (None, Some(Value::Str(s))) => {
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(Some(s.clone()))
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => None,
+            (None, None) => Some(None),
+        }
+    };
+    let agent = aliased("agent", "agent_id")??;
+    let lane = match aliased("lane", "role")? {
+        Some(l) => l,
+        None if top(&fields, "agent_id").is_some() => "worker".to_string(),
+        None => return None,
+    };
+    let status_raw = req_str("status")?;
+    let status = match status_raw.as_str() {
+        "running" => "working",
+        "waiting" | "idle" | "stale" => "blocked",
+        other => other,
+    }
+    .to_string();
+    let opt_str = |key: &str| -> Option<Option<String>> {
+        match top(&fields, key) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::Str(s)) => Some(Some(s.clone())),
+            Some(_) => None,
+        }
+    };
+    let _parent_id = opt_str("parent_id")?;
+    let progress = match top(&fields, "progress") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(n)) if (0..=100).contains(n) => Some(*n),
         Some(_) => return None,
     };
-    let ts = match top(&fields, "ts") {
+    let mut note = match (opt_str("note")?, opt_str("task")?, opt_str("alert")?) {
+        (Some(n), None, None) => n,
+        (None, Some(t), None) => t.chars().take(48).collect(),
+        (None, None, Some(a)) => a,
+        (None, Some(t), Some(a)) => format!("{}: {}", a, t.chars().take(48).collect::<String>()),
+        (None, None, None) => String::new(),
+        _ => return None,
+    };
+    if let Some(p) = progress {
+        if !note.is_empty() {
+            note.push(' ');
+        }
+        note.push_str(&format!("{p}%"));
+    }
+    if top(&fields, "ts").is_some() && top(&fields, "updated_at").is_some() {
+        return None;
+    }
+    let ts = match top(&fields, "ts").or_else(|| top(&fields, "updated_at")) {
         Some(Value::Int(n)) if (1..=MAX_TS).contains(n) => *n,
         _ => return None,
     };
@@ -416,4 +469,141 @@ pub fn parse_jsonl(text: &str) -> Fleet {
         lanes,
         ingest_errors: errors,
     }
+}
+
+/// Doc staleness threshold: 15 minutes of silence.
+pub const DEFAULT_STALENESS_SECS: i64 = 900;
+
+/// Count working lanes stale at `now` (derived, model rule; status is
+/// never rewritten, so a late check-in un-stales naturally).
+pub fn apply_staleness(fleet: &Fleet, now: i64) -> usize {
+    fleet.lanes.iter().filter(|l| l.is_stale(now)).count()
+}
+
+/// Append-only JSONL tailer (doc spec steal): byte offset across
+/// polls, partial final line held until its newline lands, truncate/
+/// rotation resets to 0. Bounded: at most 16 MiB consumed per poll,
+/// malformed complete lines counted, never fatal.
+pub struct JsonlTailer {
+    pub path: std::path::PathBuf,
+    pub offset: u64,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TailPoll {
+    pub lanes: Vec<Lane>,
+    pub errors: usize,
+}
+
+impl JsonlTailer {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            #[cfg(unix)]
+            identity: None,
+        }
+    }
+    pub fn poll_new_records(&mut self) -> std::io::Result<TailPoll> {
+        use std::io::{Read, Seek, SeekFrom};
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TailPoll::default()),
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = (meta.dev(), meta.ino());
+            if self.identity.is_some_and(|old| old != id) {
+                self.offset = 0;
+            }
+            self.identity = Some(id);
+        }
+        if meta.len() < self.offset {
+            self.offset = 0;
+        }
+        let want = (meta.len() - self.offset).min(16 * 1024 * 1024);
+        if want == 0 {
+            return Ok(TailPoll::default());
+        }
+        let mut f = std::fs::File::open(&self.path)?;
+        f.seek(SeekFrom::Start(self.offset))?;
+        let mut raw = vec![0u8; want as usize];
+        f.read_exact(&mut raw)?;
+        let valid = match raw.iter().rposition(|&b| b == b'\n') {
+            Some(i) => i + 1,
+            None => return Ok(TailPoll::default()), // partial write: wait
+        };
+        let text = String::from_utf8_lossy(&raw[..valid]);
+        let mut out = TailPoll::default();
+        for (i, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match parse_line(line, i as u64) {
+                Some(l) => out.lanes.push(l),
+                None => out.errors += 1,
+            }
+        }
+        self.offset += valid as u64;
+        Ok(out)
+    }
+}
+
+/// Zero-dependency Xorshift64 (doc synthetic generator steal).
+pub struct Xorshift64 {
+    state: u64,
+}
+impl Xorshift64 {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0xDEAD_BEEF } else { seed },
+        }
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+    pub fn range(&mut self, min: u64, max: u64) -> u64 {
+        min + self.next_u64() % (max - min + 1)
+    }
+}
+
+/// Synthetic fleet in the doc schema (labelled synthetic; tests/demo
+/// only, never dressed as real). Every 5th agent is 20m silent.
+pub fn generate_synthetic_fleet_jsonl(count: usize, now: u64) -> String {
+    let mut rng = Xorshift64::new(42);
+    let roles = ["scout", "builder", "reviewer", "conductor"];
+    let statuses = ["running", "running", "waiting", "idle", "done", "blocked"];
+    let mut out = String::new();
+    for i in 1..=count {
+        let updated = if i % 5 == 0 {
+            now.saturating_sub(1200)
+        } else {
+            now.saturating_sub(rng.range(10, 300))
+        };
+        let parent = if i > 1 && rng.range(0, 2) == 1 {
+            format!(
+                ", \"parent_id\": \"agent-{:02}\"",
+                rng.range(1, (i - 1) as u64)
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "{{\"agent_id\": \"agent-{i:02}\", \"role\": \"{}\", \"status\": \"{}\", \"progress\": {}, \"updated_at\": {updated}{parent}}}\n",
+            roles[rng.range(0, 3) as usize],
+            statuses[rng.range(0, 5) as usize],
+            rng.range(0, 100),
+        ));
+    }
+    out
 }

@@ -38,6 +38,10 @@ pub struct Frame {
     pub pixels: Vec<u8>,
     pub delay_cs: u16,
     pub disposal: u8,
+    /// Transparent index for unchanged pixels inside a dirty rect
+    /// (doc spec steal). Chosen absent from the frame's changed
+    /// pixels, so a real pixel can never quantise to invisible.
+    pub transparent: Option<u8>,
 }
 
 /// Smallest rectangle covering every pixel that differs between two
@@ -172,7 +176,67 @@ pub fn dirty_components(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Vec<Rect
 /// of the phase delay, so total phase timing is preserved. Splitting
 /// is capped at 26 components so sub-delays never exceed the phase.
 /// Small deltas — the common case — stay exactly one frame per phase.
+fn delta_frame(
+    prev: &[u8],
+    canvas: &[u8],
+    w: usize,
+    rect: Rect,
+    delay_cs: u16,
+    palette_len: usize,
+) -> Frame {
+    let mut pixels = crop(canvas, w, rect);
+    // Candidate transparent index: unused by changed pixels in rect.
+    let mut used = [false; 256];
+    let mut unchanged = 0usize;
+    for y in rect.y..rect.y + rect.h {
+        for x in rect.x..rect.x + rect.w {
+            let idx = y * w + x;
+            if prev[idx] == canvas[idx] {
+                unchanged += 1;
+            } else {
+                used[canvas[idx] as usize] = true;
+            }
+        }
+    }
+    let transparent = if unchanged > 0 {
+        (0..palette_len.min(256))
+            .find(|&c| !used[c])
+            .map(|c| c as u8)
+    } else {
+        None
+    };
+    if let Some(t) = transparent {
+        let mut n = 0;
+        for y in rect.y..rect.y + rect.h {
+            for x in rect.x..rect.x + rect.w {
+                if prev[y * w + x] == canvas[y * w + x] {
+                    pixels[n] = t;
+                }
+                n += 1;
+            }
+        }
+    }
+    Frame {
+        rect,
+        pixels,
+        delay_cs,
+        disposal: DISPOSAL_KEEP,
+        transparent,
+    }
+}
+
 pub fn delta_frames(canvases: &[Vec<u8>], w: usize, h: usize, delays_cs: &[u16]) -> Vec<Frame> {
+    delta_frames_palette(canvases, w, h, delays_cs, 16)
+}
+
+/// [`delta_frames`] for a generic 16/32/64-entry palette.
+pub fn delta_frames_palette(
+    canvases: &[Vec<u8>],
+    w: usize,
+    h: usize,
+    delays_cs: &[u16],
+    palette_len: usize,
+) -> Vec<Frame> {
     let mut frames = Vec::with_capacity(canvases.len());
     for (i, canvas) in canvases.iter().enumerate() {
         let delay_cs = delays_cs.get(i).copied().unwrap_or(50);
@@ -182,6 +246,7 @@ pub fn delta_frames(canvases: &[Vec<u8>], w: usize, h: usize, delays_cs: &[u16])
                 pixels: canvas.clone(),
                 delay_cs,
                 disposal: DISPOSAL_KEEP,
+                transparent: None,
             });
             continue;
         }
@@ -196,6 +261,7 @@ pub fn delta_frames(canvases: &[Vec<u8>], w: usize, h: usize, delays_cs: &[u16])
                 pixels: vec![canvas[0]],
                 delay_cs,
                 disposal: DISPOSAL_KEEP,
+                transparent: None,
             }),
             Some(rect) => {
                 let components = if rect.area() * 4 > w * h {
@@ -208,20 +274,24 @@ pub fn delta_frames(canvases: &[Vec<u8>], w: usize, h: usize, delays_cs: &[u16])
                     let last = components.len() - 1;
                     let last_delay = delay_cs.saturating_sub(2 * last as u16).max(2);
                     for (j, comp) in components.into_iter().enumerate() {
-                        frames.push(Frame {
-                            pixels: crop(canvas, w, comp),
-                            rect: comp,
-                            delay_cs: if j == last { last_delay } else { 2 },
-                            disposal: DISPOSAL_KEEP,
-                        });
+                        frames.push(delta_frame(
+                            &canvases[i - 1],
+                            canvas,
+                            w,
+                            comp,
+                            if j == last { last_delay } else { 2 },
+                            palette_len,
+                        ));
                     }
                 } else {
-                    frames.push(Frame {
-                        pixels: crop(canvas, w, rect),
+                    frames.push(delta_frame(
+                        &canvases[i - 1],
+                        canvas,
+                        w,
                         rect,
                         delay_cs,
-                        disposal: DISPOSAL_KEEP,
-                    });
+                        palette_len,
+                    ));
                 }
             }
         }
@@ -241,17 +311,24 @@ pub fn write_sub_blocks(out: &mut Vec<u8>, data: &[u8]) {
 /// Serialize one frame: Graphic Control Extension + Image Descriptor +
 /// LZW image data. No local color table — indices are global-palette.
 pub fn write_frame(out: &mut Vec<u8>, frame: &Frame) {
-    // GCE: disposal in bits 2..5, no transparency, no user input.
-    out.extend_from_slice(&[0x21, 0xf9, 0x04, (frame.disposal & 0x07) << 2]);
+    write_frame_min(out, frame, MIN_CODE_SIZE)
+}
+
+/// [`write_frame`] with an explicit LZW minimum code size (4/5/6 for
+/// 16/32/64-entry palettes).
+pub fn write_frame_min(out: &mut Vec<u8>, frame: &Frame, min_code_size: u8) {
+    // GCE: disposal in bits 2..5, transparent flag when set.
+    let packed = ((frame.disposal & 0x07) << 2) | u8::from(frame.transparent.is_some());
+    out.extend_from_slice(&[0x21, 0xf9, 0x04, packed]);
     out.extend_from_slice(&frame.delay_cs.to_le_bytes());
-    out.extend_from_slice(&[0x00, 0x00]); // transparent index (unused), terminator
-                                          // Image descriptor.
+    out.extend_from_slice(&[frame.transparent.unwrap_or(0), 0x00]);
+    // Image descriptor.
     out.push(0x2c);
     out.extend_from_slice(&(frame.rect.x as u16).to_le_bytes());
     out.extend_from_slice(&(frame.rect.y as u16).to_le_bytes());
     out.extend_from_slice(&(frame.rect.w as u16).to_le_bytes());
     out.extend_from_slice(&(frame.rect.h as u16).to_le_bytes());
     out.push(0x00); // no local color table, not interlaced
-    out.push(MIN_CODE_SIZE);
-    write_sub_blocks(out, &encode(&frame.pixels, MIN_CODE_SIZE));
+    out.push(min_code_size);
+    write_sub_blocks(out, &encode(&frame.pixels, min_code_size));
 }
