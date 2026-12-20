@@ -140,15 +140,34 @@ fi
 say "install prefix: $PREFIX$([ "$PREFIX" = "$SRC" ] && echo ' (in place)')"
 
 # --- file copy (prefix installs only; state never overwritten) -------
+# Keep in sync with the share/fleet-gif list in
+# packaging/homebrew/fleet-gif.rb (tests/test_integrations.py guards both).
 RUNTIME_FILES="main.rs checkin.sh update.sh install.sh command.py command.sh micro.py codec.py
-flowchart.py arch_fleet.py theme.py bench_tokens.py micro-dict.json
+flowchart.py arch_fleet.py theme.py bench_tokens.py bench_stress.py
+sync.py watch.sh action.yml micro-dict.json
 SKILL.md README.md LICENSE NOTICE"
-EXEC_FILES="checkin.sh update.sh install.sh command.py command.sh micro.py codec.py flowchart.py arch_fleet.py bench_tokens.py"
+# Whole trees copied recursively (rust/target and __pycache__ excluded):
+# examples (themes/integrations/sync fixtures), docs, the integrations
+# package, and the Rust core source watch.sh builds from.
+RUNTIME_DIRS="examples docs integrations rust"
+EXEC_FILES="checkin.sh update.sh install.sh command.py command.sh micro.py codec.py flowchart.py arch_fleet.py bench_tokens.py bench_stress.py sync.py watch.sh"
 
 copy_if_changed() { # src dst
   refuse_symlink "$1"
   refuse_symlink "$2"
-  refuse_symlink "$(dirname -- "$2")"
+  # Refuse every existing destination ancestor down to the prefix, so a
+  # symlinked intermediate directory cannot redirect a nested copy
+  # (examples/themes/..., rust/src/...) outside the prefix. Ancestors
+  # above the prefix are the caller's business (e.g. /tmp on macOS).
+  _anc=$(dirname -- "$2")
+  while :; do
+    case "$_anc" in
+      "$PREFIX"|"$PREFIX"/*) refuse_symlink "$_anc" ;;
+      *) break ;;
+    esac
+    [ "$_anc" = "$PREFIX" ] && break
+    _anc=$(dirname -- "$_anc")
+  done
   if [ -e "$2" ] && [ ! -f "$2" ]; then die "destination exists and is not a regular file: $2"; fi
   if [ -f "$2" ] && cmp -s "$1" "$2"; then
     say "unchanged: $2"
@@ -162,22 +181,34 @@ copy_if_changed() { # src dst
 }
 
 for f in $RUNTIME_FILES; do refuse_symlink "$SRC/$f"; done
+# No symlinks anywhere in a copied tree (build output excluded): a link
+# inside examples/ or rust/ must never pull outside content into the
+# prefix, and copy_if_changed refuses destination links per file.
+for d in $RUNTIME_DIRS; do
+  [ -d "$SRC/$d" ] || continue
+  refuse_symlink "$SRC/$d"
+  _links=$(find "$SRC/$d" \( -path "$SRC/rust/target" -o -name __pycache__ \) -prune \
+             -o -type l -print)
+  [ -z "$_links" ] || die "refusing symlinks in runtime tree $SRC/$d: $_links"
+done
 if [ "$PREFIX" = "$SRC" ]; then
   for f in $RUNTIME_FILES; do refuse_symlink "$PREFIX/$f"; done
 fi
 for _p in "$PREFIX/fleet-gif" "$PREFIX/micro-lanes.json" "$PREFIX/checkins.jsonl" \
           "$PREFIX/fleet.gif" "$PREFIX/bin" "$PREFIX/bin/flock" \
           "$PREFIX/bin/fleet-checkin" "$PREFIX/examples" \
-          "$PREFIX/examples/adapters" "$PREFIX/docs"; do
+          "$PREFIX/examples/adapters" "$PREFIX/docs" \
+          "$PREFIX/integrations" "$PREFIX/rust"; do
   refuse_symlink "$_p"
 done
 if [ "$PREFIX" != "$SRC" ]; then
   for f in $RUNTIME_FILES; do copy_if_changed "$SRC/$f" "$PREFIX/$f"; done
-  for d in examples examples/adapters docs; do
+  for d in $RUNTIME_DIRS; do
     [ -d "$SRC/$d" ] || continue
-    for f in "$SRC/$d"/*; do
-      [ -f "$f" ] || continue
-      copy_if_changed "$f" "$PREFIX/$d/$(basename -- "$f")"
+    find "$SRC/$d" \( -path "$SRC/rust/target" -o -name __pycache__ \) -prune \
+      -o -type f ! -name '*.pyc' -print |
+    while IFS= read -r f; do
+      copy_if_changed "$f" "$PREFIX/$d/${f#"$SRC/$d"/}"
     done
   done
   if [ "$DRY" = 0 ]; then

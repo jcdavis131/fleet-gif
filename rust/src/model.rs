@@ -67,8 +67,14 @@ pub struct Lane {
     pub note: String,
     /// Check-in time, epoch seconds.
     pub ts: i64,
-    /// Ingest order (line number); breaks `ts` ties, latest line wins.
+    /// File `seq` when the row carried one (checkin.sh / `checkin`
+    /// subcommand assign a monotonic seq under lock); 0 = legacy row
+    /// with no seq. When either row for a lane has `seq > 0`, seq is
+    /// the latest-wins authority (grid parity): a replayed older row
+    /// never resurrects a lane, whatever its `ts` claims.
     pub seq: u64,
+    /// Ingest order (line number); breaks `ts` ties for legacy rows.
+    pub ord: u64,
 }
 
 impl Lane {
@@ -80,6 +86,7 @@ impl Lane {
             note: note.to_string(),
             ts,
             seq: 0,
+            ord: 0,
         }
     }
 

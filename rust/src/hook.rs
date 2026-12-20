@@ -373,6 +373,21 @@ fn valid_saved_stty(saved: &str) -> bool {
 /// raw mode fails part-way, the saved mode is put back before
 /// returning `None`, so the terminal is never left half-raw.
 pub fn enter_raw_mode() -> Option<String> {
+    enter_raw_mode_args(&["raw", "-echo"])
+}
+
+/// Raw mode with a read timeout (`VMIN=0`, `VTIME` in deciseconds:
+/// `read` returns 0 after that long with no key) so the watch TUI
+/// can poll the check-ins file between keys without threads or
+/// dependencies. A 0-byte read in this mode means "timeout", not
+/// EOF; a closed terminal surfaces as a read error. Ctrl-D arrives
+/// as byte 0x04. `deciseconds` is clamped to 1..=50 (100ms..5s).
+pub fn enter_raw_mode_polling(deciseconds: u64) -> Option<String> {
+    let ds = deciseconds.clamp(1, 50).to_string();
+    enter_raw_mode_args(&["raw", "-echo", "min", "0", "time", &ds])
+}
+
+fn enter_raw_mode_args(args: &[&str]) -> Option<String> {
     let saved = stty_command()
         .arg("-g")
         .output()
@@ -383,7 +398,7 @@ pub fn enter_raw_mode() -> Option<String> {
         return None;
     }
     let ok = stty_command()
-        .args(["raw", "-echo"])
+        .args(args)
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -393,6 +408,24 @@ pub fn enter_raw_mode() -> Option<String> {
         restore_stty(&saved);
         None
     }
+}
+
+/// Terminal size `(rows, cols)` via `stty size` on inherited stdin,
+/// clamped to a sane TUI range. `None` when unavailable or the tty
+/// reports 0 (a fresh PTY) — callers fall back to 80x24.
+pub fn terminal_size() -> Option<(usize, usize)> {
+    let out = stty_command().arg("size").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut parts = text.split_whitespace();
+    let rows: usize = parts.next()?.parse().ok()?;
+    let cols: usize = parts.next()?.parse().ok()?;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some((rows.clamp(10, 500), cols.clamp(40, 1000)))
 }
 
 /// Restore a saved `stty -g` mode on this process's stdin. Returns

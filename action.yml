@@ -1,0 +1,328 @@
+name: fleet-gif
+description: >-
+  Render fleet.gif + a triage badge SVG from a checkins.jsonl SSOT,
+  upload them as a workflow artifact, and optionally commit them back.
+  Requires rustc and python3 on the runner (ubuntu-latest has both).
+author: fleet-gif
+branding:
+  icon: activity
+  color: green
+
+inputs:
+  checkins:
+    description: Path to checkins.jsonl (append-only SSOT), relative to the workspace.
+    required: false
+    default: checkins.jsonl
+  output-gif:
+    description: Where to write the rendered GIF, relative to the workspace.
+    required: false
+    default: fleet.gif
+  badge:
+    description: Where to write the triage badge SVG. Empty string skips the badge file.
+    required: false
+    default: fleet-badge.svg
+  artifact-name:
+    description: Name of the uploaded artifact.
+    required: false
+    default: fleet-gif
+  upload-artifact:
+    description: Upload the GIF (and badge) as a workflow artifact (true/false).
+    required: false
+    default: "true"
+  artifact-retention-days:
+    description: Artifact retention in days (1-90).
+    required: false
+    default: "14"
+  commit-back:
+    description: >-
+      Commit the GIF/badge back to the triggering branch (true/false).
+      Default off. Needs `permissions: contents: write` in the caller,
+      refuses pull_request events and non-branch refs, never force-pushes.
+    required: false
+    default: "false"
+  commit-message:
+    description: Commit message used when commit-back is true.
+    required: false
+    default: "chore: update fleet.gif [skip ci]"
+  now:
+    description: >-
+      Epoch seconds for stale/header-state math. Empty = wall clock.
+      Set it only for reproducible synthetic renders.
+    required: false
+    default: ""
+
+outputs:
+  state:
+    description: Header state word - ALERT, WARN, or OK (never color alone).
+    value: ${{ steps.render.outputs.state }}
+  label:
+    description: Compact triage label, e.g. !1F1B1W2D2.
+    value: ${{ steps.render.outputs.label }}
+  needs-human:
+    description: Lanes waiting on a human.
+    value: ${{ steps.render.outputs.needs-human }}
+  failed:
+    description: Failed lanes (including malformed-row error cells).
+    value: ${{ steps.render.outputs.failed }}
+  blocked:
+    description: Blocked lanes.
+    value: ${{ steps.render.outputs.blocked }}
+  working:
+    description: Working lanes (stale is a subset).
+    value: ${{ steps.render.outputs.working }}
+  done:
+    description: Done lanes.
+    value: ${{ steps.render.outputs.done }}
+  stale:
+    description: Working lanes silent for over 900 seconds.
+    value: ${{ steps.render.outputs.stale }}
+  errors:
+    description: Malformed check-in rows quarantined as error cells.
+    value: ${{ steps.render.outputs.errors }}
+  gif-path:
+    description: Path of the rendered GIF.
+    value: ${{ steps.render.outputs.gif-path }}
+  badge-path:
+    description: Path of the badge SVG (empty if badge input was empty).
+    value: ${{ steps.render.outputs.badge-path }}
+
+runs:
+  using: composite
+  steps:
+    # Inputs reach shell only through env:, never interpolated into run:,
+    # so a hostile path/message cannot become shell code.
+    - name: Validate inputs, render fleet.gif and badge
+      id: render
+      shell: bash
+      env:
+        IN_CHECKINS: ${{ inputs.checkins }}
+        IN_OUTPUT_GIF: ${{ inputs.output-gif }}
+        IN_BADGE: ${{ inputs.badge }}
+        IN_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        IN_UPLOAD: ${{ inputs.upload-artifact }}
+        IN_RETENTION: ${{ inputs.artifact-retention-days }}
+        IN_COMMIT_BACK: ${{ inputs.commit-back }}
+        IN_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        IN_NOW: ${{ inputs.now }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import os, re, sys
+        def fail(msg):
+            print("::error::fleet-gif: " + msg); sys.exit(1)
+        # Canonical containment, distinctness, .git denial, symlink
+        # refusal. The charset/.. checks below are necessary but not
+        # sufficient: a symlinked directory inside the workspace can
+        # point anywhere, checkins==output-gif would overwrite the
+        # SSOT with a GIF, and .git/... paths would let commit-back
+        # stage repository internals. So every path is also resolved
+        # against the canonical workspace, every existing component
+        # must not be a symlink, no component may be .git (any case),
+        # and the three paths must be canonically distinct.
+        WORKSPACE = os.path.realpath(os.environ.get("GITHUB_WORKSPACE")
+                                     or os.getcwd())
+        def canonical(name, value):
+            parts = value.split("/")
+            if any(part.lower() == ".git" for part in parts):
+                fail("%s must not point into .git" % name)
+            probe = WORKSPACE
+            for part in parts:
+                probe = os.path.join(probe, part)
+                if os.path.islink(probe):
+                    fail("%s must not traverse a symlink: %s"
+                         % (name, value))
+            resolved = os.path.realpath(os.path.join(WORKSPACE, value))
+            if os.path.commonpath([WORKSPACE, resolved]) != WORKSPACE \
+                    or resolved == WORKSPACE:
+                fail("%s must stay inside the workspace" % name)
+            rel = os.path.relpath(resolved, WORKSPACE)
+            if any(part.lower() == ".git" for part in rel.split(os.sep)):
+                fail("%s must not point into .git" % name)
+            return resolved
+        for name in ("IN_UPLOAD", "IN_COMMIT_BACK"):
+            if os.environ[name] not in ("true", "false"):
+                fail("%s must be true or false" % name.lower())
+        path_re = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/ -]*$")
+        for name in ("IN_CHECKINS", "IN_OUTPUT_GIF", "IN_BADGE"):
+            value = os.environ[name]
+            if name == "IN_BADGE" and value == "":
+                continue
+            if not value or value != value.strip() or not path_re.match(value):
+                fail("%s must be a plain relative path" % name.lower())
+            if value.startswith("/") or value.endswith("/") or \
+                    ".." in value.split("/"):
+                fail("%s must stay inside the workspace (no ..)" % name.lower())
+        if not re.match(r"^[A-Za-z0-9._-]+$", os.environ["IN_ARTIFACT_NAME"]):
+            fail("artifact-name must match [A-Za-z0-9._-]+")
+        if not re.match(r"^[0-9]+$", os.environ["IN_RETENTION"]) or \
+                not 1 <= int(os.environ["IN_RETENTION"]) <= 90:
+            fail("artifact-retention-days must be 1-90")
+        if os.environ["IN_NOW"] and not re.match(r"^[0-9]+$", os.environ["IN_NOW"]):
+            fail("now must be epoch seconds (digits) or empty")
+        msg = os.environ["IN_COMMIT_MESSAGE"]
+        if not msg or len(msg) > 200 or any(ord(c) < 32 for c in msg):
+            fail("commit-message must be one line, 1-200 chars")
+        canon = {"checkins": canonical("checkins",
+                                       os.environ["IN_CHECKINS"]),
+                 "output-gif": canonical("output-gif",
+                                         os.environ["IN_OUTPUT_GIF"])}
+        if os.environ["IN_BADGE"]:
+            canon["badge"] = canonical("badge", os.environ["IN_BADGE"])
+        seen = {}
+        for name, resolved in canon.items():
+            if resolved in seen:
+                fail("%s and %s must be distinct paths (both resolve "
+                     "to %s)" % (seen[resolved], name,
+                                 os.path.relpath(resolved, WORKSPACE)))
+            seen[resolved] = name
+        if not os.path.isfile(os.environ["IN_CHECKINS"]):
+            fail("checkins file not found: " + os.environ["IN_CHECKINS"])
+        PY
+        RUSTC="$(command -v rustc || echo "$HOME/.cargo/bin/rustc")"
+        if [ ! -x "$RUSTC" ]; then
+          echo "::error::fleet-gif: rustc is required on the runner (zero-crate renderer)"
+          exit 1
+        fi
+        mkdir -p "$(dirname "$IN_OUTPUT_GIF")"
+        BIN="$RUNNER_TEMP/fleet-gif-bin"
+        "$RUSTC" -O -o "$BIN" "$GITHUB_ACTION_PATH/main.rs"
+        if [ -n "$IN_NOW" ]; then
+          "$BIN" "$IN_CHECKINS" "$IN_OUTPUT_GIF" "$IN_NOW"
+        else
+          "$BIN" "$IN_CHECKINS" "$IN_OUTPUT_GIF"
+        fi
+        if [ "$(head -c 6 "$IN_OUTPUT_GIF")" != "GIF89a" ]; then
+          echo "::error::fleet-gif: renderer did not produce a GIF89a file"
+          exit 1
+        fi
+        BADGE_ARGS=()
+        if [ -n "$IN_BADGE" ]; then
+          mkdir -p "$(dirname "$IN_BADGE")"
+          BADGE_ARGS+=(--out "$IN_BADGE")
+        fi
+        if [ -n "$IN_NOW" ]; then
+          BADGE_ARGS+=(--now "$IN_NOW")
+        fi
+        python3 "$GITHUB_ACTION_PATH/integrations/badge.py" \
+          "$IN_CHECKINS" ${BADGE_ARGS[@]+"${BADGE_ARGS[@]}"} --json \
+          > "$RUNNER_TEMP/fleet-triage.json"
+        python3 - <<'PY'
+        import json, os
+        with open(os.path.join(os.environ["RUNNER_TEMP"],
+                               "fleet-triage.json")) as fh:
+            t = json.load(fh)
+        k = t["counts"]
+        outputs = {
+            "state": t["state"], "label": t["label"],
+            "needs-human": k["needs_human"], "failed": k["failed"],
+            "blocked": k["blocked"], "working": k["working"],
+            "done": k["done"], "stale": k["stale"], "errors": k["errors"],
+            "gif-path": os.environ["IN_OUTPUT_GIF"],
+            "badge-path": os.environ["IN_BADGE"],
+        }
+        with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+            for key, value in outputs.items():
+                fh.write("%s=%s\n" % (key, value))
+        words = ("%d needs-human, %d failed, %d blocked, %d working, "
+                 "%d done, %d stale, %d error rows"
+                 % (k["needs_human"], k["failed"], k["blocked"],
+                    k["working"], k["done"], k["stale"], k["errors"]))
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+            fh.write("## fleet triage %s `%s`\n\n%s\n"
+                     % (t["state"], t["label"], words))
+        level = "warning" if t["state"] in ("ALERT", "WARN") else "notice"
+        print("::%s::fleet %s %s (%s)" % (level, t["state"], t["label"], words))
+        PY
+
+    - name: Upload fleet.gif and badge artifact
+      if: inputs.upload-artifact == 'true' && inputs.badge != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          ${{ inputs.output-gif }}
+          ${{ inputs.badge }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.artifact-retention-days }}
+        overwrite: true
+
+    - name: Upload fleet.gif artifact (badge skipped)
+      if: inputs.upload-artifact == 'true' && inputs.badge == ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.output-gif }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.artifact-retention-days }}
+        overwrite: true
+
+    # Guarded: default off, branch refs only, no pull_request (detached /
+    # fork head), only the GIF/badge paths are staged (-f because fleet.gif
+    # is commonly gitignored), no-change is a clean no-op, push is a plain
+    # fast-forward push to the triggering branch -- never force. A branch
+    # that moved under us fails the push loudly instead of clobbering.
+    - name: Commit fleet.gif/badge back (opt-in)
+      if: inputs.commit-back == 'true'
+      shell: bash
+      env:
+        IN_OUTPUT_GIF: ${{ inputs.output-gif }}
+        IN_BADGE: ${{ inputs.badge }}
+        IN_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+      run: |
+        set -euo pipefail
+        case "$GITHUB_EVENT_NAME" in
+          pull_request|pull_request_target)
+            echo "::error::fleet-gif: commit-back refuses pull_request events"
+            exit 1 ;;
+        esac
+        case "$GITHUB_REF" in
+          refs/heads/*) BRANCH="${GITHUB_REF#refs/heads/}" ;;
+          *)
+            echo "::error::fleet-gif: commit-back needs a branch ref, got $GITHUB_REF"
+            exit 1 ;;
+        esac
+        git rev-parse --is-inside-work-tree > /dev/null
+        # Re-check at staging time (defense in depth: the render step
+        # validated these, but nothing between steps may swap a path
+        # for a symlink or a .git target that git add -f would stage).
+        python3 - <<'PY'
+        import os, sys
+        workspace = os.path.realpath(os.environ.get("GITHUB_WORKSPACE")
+                                     or os.getcwd())
+        seen = set()
+        for name in ("IN_OUTPUT_GIF", "IN_BADGE"):
+            value = os.environ[name]
+            if not value:
+                continue
+            if any(part.lower() == ".git" for part in value.split("/")):
+                print("::error::fleet-gif: %s must not point into .git"
+                      % name.lower()); sys.exit(1)
+            probe = workspace
+            for part in value.split("/"):
+                probe = os.path.join(probe, part)
+                if os.path.islink(probe):
+                    print("::error::fleet-gif: %s must not traverse a "
+                          "symlink: %s" % (name.lower(), value))
+                    sys.exit(1)
+            resolved = os.path.realpath(os.path.join(workspace, value))
+            if os.path.commonpath([workspace, resolved]) != workspace:
+                print("::error::fleet-gif: %s escapes the workspace"
+                      % name.lower()); sys.exit(1)
+            if resolved in seen:
+                print("::error::fleet-gif: output-gif and badge must "
+                      "be distinct paths"); sys.exit(1)
+            seen.add(resolved)
+        PY
+        PATHS=("$IN_OUTPUT_GIF")
+        if [ -n "$IN_BADGE" ]; then
+          PATHS+=("$IN_BADGE")
+        fi
+        git config user.name "fleet-gif action"
+        git config user.email "fleet-gif@localhost"
+        git add -f -- "${PATHS[@]}"
+        if git diff --cached --quiet -- "${PATHS[@]}"; then
+          echo "fleet-gif: GIF/badge unchanged, nothing to commit"
+          exit 0
+        fi
+        git commit -m "$IN_COMMIT_MESSAGE" -- "${PATHS[@]}"
+        git push origin "HEAD:refs/heads/$BRANCH"

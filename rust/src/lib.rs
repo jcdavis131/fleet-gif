@@ -9,6 +9,8 @@
 //! - [`gif`]      GIF89a encoder/decoder (palette, LZW, delta frames)
 //! - [`renderer`] fleet -> indexed-pixel canvas -> animated GIF bytes
 //! - [`hook`]     opt-in terminal-stdin keyboard control (never a global hook)
+//! - [`checkin`]  append one check-in row (validate, seq, spool, drain)
+//! - [`watch`]    live terminal triage view state + frame rendering
 //!
 //! Design rules inherited from the Python/`main.rs` fleet-gif:
 //! triage first (header answers who needs a human), silence renders as a
@@ -23,6 +25,7 @@
 #![allow(clippy::manual_is_multiple_of)]
 #![allow(clippy::manual_checked_ops)]
 
+pub mod checkin;
 pub mod font;
 pub mod gif;
 pub mod hook;
@@ -31,3 +34,4 @@ pub mod layout;
 pub mod model;
 pub mod renderer;
 pub mod triage;
+pub mod watch;

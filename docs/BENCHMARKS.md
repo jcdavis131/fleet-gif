@@ -26,11 +26,11 @@ pinned method, corpus + bench hashes).
 | GIF growth per same-triage check-in | **+357 B median (353–362 B, 2026-12-19)** | 30 same-band appends, 12-lane synthetic fleet; triage-changing check-ins compact instead (growth ~0, full rewrite — README measured table) |
 | JSONL growth per check-in | ~104 B synthetic notes (2026-12-19 seed); 133.2 B real corpus mean | file size / lines |
 | grid full render (compaction) | **5,457 B** (2026-12-19); ~23 ms median (2026-12-17) | 12 lanes, 170×94, 4 frames |
-| grid same-triage append at scale | +498 B (150 lanes), +452 B (1,000), +421 B (6,000); bounded <900 B (test-asserted; kill line §4 is tighter, >650 B) | synthetic fleets, `tests/test_scale_3sec.py` |
+| grid same-triage append at scale | +498 B (150 lanes), +452 B (1,000), +421 B (6,000) (`tests/test_scale_3sec.py` mixes); seeded stress mixes (2026-12-20) +480 B (100), **+533 B (1,000)**, +399 B (6,000), probes to +554 B — honest range **+357–554 B** across 12–6,000 lanes/mixes (append peaks at intermediate header-label lengths; docs/STRESS.md D2); bounded <900 B (test-asserted; kill line §4 is tighter, >650 B, not breached) | synthetic fleets |
 | flowchart base render | 76,156 B, ~463 ms median (2026-12-17) | 40 cells, 840×686, 5 runs |
 | flowchart stacked update | 2,095–2,249 B (2.8–3.0% of base), 32–93 ms (2026-12-17, 40-cell board) | 3 updates, same board |
 | flowchart example (shipped spec) | **base 28,131 B; updates +2,398/+2,475/+2,608 B = 8.5–9.3% of base (2026-12-19 re-measure; prior render 8.4% median update) — breaches the old flat 5% kill line, see §4 reset** | 13 cells, 840×314, synthetic; exact bytes vary with header stamp |
-| flowchart mobile hero (`assets/flowchart.gif`) | **~40.7 KB, 400×1372, 1 frame (2026-12-19; exact bytes vary with the header stamp)** | `--mobile --width 400`, shipped spec |
+| flowchart mobile hero (`assets/flowchart.gif`) | **42,843 B, 400×1372, 1 frame (2026-12-20 hero theme; exact bytes vary with the header stamp)** | `--mobile --width 400`, shipped spec, alt sidecars |
 | binary | 4,715,816 B unstripped; **519,896 B stripped = 520 KB (measured 2026-12-19)** | `rustc -O main.rs` + `strip`, zero crates |
 | idle drain | **0** | no daemon, server, network, or polling |
 
@@ -217,7 +217,7 @@ check-ins compact immediately (frame 0 current); only same-triage
 check-ins micro-append. Palette reserves all
 status colors incl. alert red. Header carries HHMM/as-of stamp. Writes are
 tmp+rename atomic; check-in flock mandatory (lock failure spools, never
-drops). Realistic wire ~5 tokens. v0.2 adds cooperative command verbs
+drops; spool append/drain serialize on `checkins.spool.lock`, D1 fix). Realistic wire ~5 tokens. v0.2 adds cooperative command verbs
 (assign/ack/redirect/kill — kill is a stop request, never a process
 kill; docs/COMMANDS.md), mobile/alt/reduced-motion boards, and the
 60-cell scale cap. Human 3-second test: NOT YET RUN

@@ -695,9 +695,17 @@ def update(msg, dry=False, render_kw=None):
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB); break
         except BlockingIOError:
             if time.time() > deadline:
-                with open(CHECKINS + ".spool.jsonl", "a") as fh:
-                    fh.write(json.dumps({**row, "spooled": True}) + "\n")
-                    fh.flush(); os.fsync(fh.fileno())
+                # Spool flock vs concurrent spool appends (D1 pattern).
+                lfd = os.open(CHECKINS + ".spool.lock",
+                              os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    try: fcntl.flock(lfd, fcntl.LOCK_EX)
+                    except OSError: pass
+                    with open(CHECKINS + ".spool.jsonl", "a") as fh:
+                        fh.write(json.dumps({**row, "spooled": True}) + "\n")
+                        fh.flush(); os.fsync(fh.fileno())
+                finally:
+                    os.close(lfd)
                 raise SystemExit("lock timeout: update spooled, not dropped")
             time.sleep(0.05)
     try:

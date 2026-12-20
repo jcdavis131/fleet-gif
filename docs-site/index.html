@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fleet-gif — your whole agent fleet in one tiny animated GIF</title>
+<meta name="description" content="Triage-first fleet status as one glanceable GIF. No server, no daemon, no account, no network. Silence renders as a stall, never as progress.">
+<style>
+  :root {
+    --bg: #f6f7f9; --surface: #ffffff; --text: #16181d; --muted: #4c5260;
+    --border: #d8dce3; --accent: #0b5cad; --code-bg: #eceef2;
+    --alert: #b3261e; --warn: #8a5a00; --ok: #146c2e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101216; --surface: #181b21; --text: #eceef2; --muted: #a7aeba;
+      --border: #2b303a; --accent: #6db3f2; --code-bg: #1f232c;
+      --alert: #ff8a80; --warn: #ffcf7d; --ok: #7dd87d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 17px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 52rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1 { font-size: 2.2rem; line-height: 1.15; margin: 0.5rem 0; }
+  h2 { font-size: 1.4rem; margin: 2.5rem 0 0.75rem; }
+  p { margin: 0.75rem 0; }
+  .tagline { font-size: 1.2rem; color: var(--muted); }
+  .rule { font-weight: 700; }
+  figure { margin: 1.5rem 0; }
+  figure img {
+    display: block; max-width: 100%; height: auto; image-rendering: pixelated;
+    border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+  }
+  figcaption { color: var(--muted); font-size: 0.92rem; margin-top: 0.5rem; }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 1rem; overflow-x: auto;
+    font: 0.9rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  p code, li code, td code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+  th, td { border: 1px solid var(--border); padding: 0.55rem 0.75rem; text-align: left; vertical-align: top; }
+  th { background: var(--surface); }
+  a { color: var(--accent); }
+  .status-alert { color: var(--alert); font-weight: 700; }
+  .status-warn { color: var(--warn); font-weight: 700; }
+  .status-ok { color: var(--ok); font-weight: 700; }
+  .note {
+    background: var(--surface); border: 1px solid var(--border);
+    border-left: 4px solid var(--accent); border-radius: 6px;
+    padding: 0.75rem 1rem; margin: 1rem 0;
+  }
+  footer { color: var(--muted); font-size: 0.92rem; margin-top: 3rem;
+           border-top: 1px solid var(--border); padding-top: 1rem; }
+  @media (prefers-reduced-motion: reduce) {
+    /* The demo GIFs animate; the first frame is the whole story by
+       design, so a paused/static view still triages. Browsers cannot
+       pause a GIF from CSS — the static PNG + alt-text sidecars in the
+       repo (docs/ACCESSIBILITY.md) are the reduced-motion path. */
+    html { scroll-behavior: auto; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>fleet-gif</h1>
+  <p class="tagline">Your whole agent fleet in one tiny animated GIF.
+  No server, no daemon, no account, no network.</p>
+  <p class="rule">Silence renders as a stall, never as progress.</p>
+
+  <figure>
+    <img src="../assets/demo.gif" width="606" height="318"
+         alt="Synthetic fleet grid demo, 36 lanes: triage header 2 needs-human, 1 failed, 2 blocked, 6 working, 25 done; exception cells first, 25 done collapsed to one cell">
+    <figcaption>Synthetic example fleet (<code>assets/demo-checkins.jsonl</code>,
+    36 lanes, fixed timestamp, shown at 3×). First frame is the whole story: header counts,
+    urgency-sorted cells, exceptions first.
+    <span class="status-alert">Red header = act now.</span></figcaption>
+  </figure>
+
+  <h2>Why</h2>
+  <p>Agent fleets fail by invisibility: stalled lanes, silent blocks,
+  and “needs a human” asks buried in chat. fleet-gif makes the fleet
+  one glanceable image:</p>
+  <ul>
+    <li><strong>Triage first.</strong> The header answers, in order: who
+    needs me (<code>!n</code>), what failed/blocked (<code>Fn Bn</code>),
+    what's moving (<code>Wn</code>), what's done (<code>Dn</code>), what's
+    stale (<code>Sn</code>). <span class="status-ok">Green = all clear</span>,
+    <span class="status-warn">yellow = blocked/stalled</span>,
+    <span class="status-alert">red = a human is needed or a lane failed</span>.</li>
+    <li><strong>Sorted by urgency, not activity.</strong> Completions
+    never bury problems. Status is shape + glyph + color, never color
+    alone.</li>
+    <li><strong>Stall detection is free.</strong> A <code>working</code>
+    lane silent &gt;15 min turns yellow <code>S</code>, &gt;60 min
+    magenta. No heartbeat daemon — the age of the last check-in
+    <em>is</em> the signal.</li>
+    <li><strong>Append-only JSONL is the single source of truth.</strong>
+    The GIF is a view, always regenerable. Latest line per agent+lane
+    wins; correct mistakes by appending, never by editing history.</li>
+    <li><strong>Scale.</strong> Display hard-capped at 60 cells at any
+    fleet size (tested to 6,000 lanes), exception-first past the cap,
+    exact counts never abbreviated or clipped.</li>
+  </ul>
+
+  <figure>
+    <img src="../assets/flowchart.gif" width="400" height="1372"
+         alt="Mobile flowchart board: triage header, then one large-text cell per component in urgency order.">
+    <figcaption>Architecture flowchart board (synthetic example spec):
+    describe any system as JSON, stack ~2&nbsp;KB partial-frame updates
+    from ~5-token wire messages like <code>cur done 87</code>.</figcaption>
+  </figure>
+
+  <h2>Quickstart (60 seconds)</h2>
+  <pre><code>git clone https://github.com/jcdavis131/fleet-gif.git &amp;&amp; cd fleet-gif &amp;&amp; ./install.sh
+
+# 1. Check in.
+./checkin.sh my-agent ingest working "reading index"
+./checkin.sh my-agent ingest done "2100 labels"
+./checkin.sh other-agent publish needs_human "license decision needed"
+
+# 2. Look at fleet.gif. That's the whole UI.</code></pre>
+  <p>Requirements: macOS or Linux, <code>rustc &gt;= 1.70</code>,
+  <code>python3 &gt;= 3.8</code>; Pillow only for the flowchart/board.
+  No sudo; the default install uses no network. Full matrix, Windows
+  status, and uninstall: <a href="../docs/INSTALL.md">docs/INSTALL.md</a>.</p>
+
+  <h2>Install options, honestly labelled</h2>
+  <table>
+    <tr><th>Channel</th><th>Status</th><th>Command</th></tr>
+    <tr>
+      <td>git clone + <code>./install.sh</code> (full product)</td>
+      <td><strong>Live</strong> — macOS/Linux, CI-tested</td>
+      <td><code>git clone … &amp;&amp; ./install.sh</code></td>
+    </tr>
+    <tr>
+      <td>Rust core from git</td>
+      <td><strong>Works today</strong> — macOS/Linux/Windows</td>
+      <td><code>cargo install --git https://github.com/jcdavis131/fleet-gif fleet-gif-core</code></td>
+    </tr>
+    <tr>
+      <td>crates.io <code>fleet-gif-core</code></td>
+      <td>Prepared, <strong>not published yet</strong></td>
+      <td><code>cargo install fleet-gif-core</code> (after publish)</td>
+    </tr>
+    <tr>
+      <td>Homebrew tap</td>
+      <td>Formula template ready, <strong>not published yet</strong></td>
+      <td><code>brew install jcdavis131/tap/fleet-gif</code> (after publish)</td>
+    </tr>
+    <tr>
+      <td>Windows native</td>
+      <td>Partial: grid + Rust core render CI-tested; no native <code>flock</code>/<code>stty</code>, so Rust check-in spools instead of appending and live watch/<code>--keys</code> are unavailable (<code>--once</code> works); shell/Python layer unsupported (use WSL for the full product)</td>
+      <td><code>rustc -O -o fleet-gif.exe main.rs</code></td>
+    </tr>
+  </table>
+
+  <h2>The check-in is the whole protocol</h2>
+  <pre><code>{"agent":"demo","lane":"publish","status":"needs_human","note":"synthetic example license decision","ts":1797523300}</code></pre>
+  <p>Statuses: <code>working | done | blocked | needs_human | failed</code>.
+  Below the human, agents talk in measured micro-messages —
+  <code>oa done 87 oc</code> instead of a paragraph (~5 tokens realistic,
+  measured; methodology in the repo's benchmarks doc). Hierarchy rule:
+  worker → project lead → program lead → department lead → chief →
+  human. Only decisions, blockers, and failures reach the human, in
+  words.</p>
+
+  <div class="note">
+    <p><strong>Demo data is synthetic.</strong> Every GIF and fixture on
+    this page renders labelled synthetic examples at fixed timestamps.
+    Real fleets generate their own from real check-ins. Human 3-second
+    comprehension testing is designed but not yet run — no claim here
+    rests on it.</p>
+  </div>
+
+  <h2>Go deeper</h2>
+  <ul>
+    <li><a href="../README.md">README</a> — measured overhead, scale, wire forms</li>
+    <li><a href="../docs/INSTALL.md">Install</a> — every channel, Windows status</li>
+    <li><a href="../examples/README.md">Examples</a> — fixtures, adapters, themes</li>
+    <li><a href="../docs/HOW-IT-WORKS.md">How it works</a> — micro-frames, compaction, locking</li>
+    <li><a href="../docs/PROTOCOL.md">Protocol</a> — status verbs and the micro wire</li>
+    <li><a href="https://github.com/jcdavis131/fleet-gif">Source on GitHub</a></li>
+  </ul>
+
+  <footer>
+    <p>fleet-gif · Apache-2.0 · Copyright 2026 JC Davis ·
+    This page is a single self-contained HTML file: no scripts, no
+    trackers, no external assets. The demo GIFs load by relative path
+    from the repo's <code>assets/</code>.</p>
+  </footer>
+</main>
+</body>
+</html>

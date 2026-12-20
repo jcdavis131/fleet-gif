@@ -12,7 +12,15 @@ __pycache__/
 .bench-scratch/
 checkins.spool.jsonl
 *.spool.jsonl
+*.spool.draining.*
 .render-spool
+# webhook dedupe state + lock (per-platform defaults and overrides)
+.fleet-webhook-state*.json
+.fleet-webhook-state*.json.lock
+# sync shared keys (docs/SYNC.md: ~/.fleet-sync.key) -- never commit
+.fleet-sync.key
+fleet-sync.key
+*.fleet-sync.key
 micro-lanes.json
 micro-lanes.json.lock
 *.lock
@@ -28,3 +36,5 @@ tmp*/
 
 # Rust core build output
 rust/target/
+
+!rust/tests/fixtures/checkins.jsonl

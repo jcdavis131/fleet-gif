@@ -52,3 +52,45 @@ jobs:
           python3 tests/test_install.py
           python3 flowchart.py render examples/flowchart.spec.json /tmp/board.gif --mobile --reduced-motion --alt
           test -f /tmp/board.gif.alt.txt
+  windows:
+    # Windows scope, honestly: the grid renderer (main.rs) and the Rust
+    # core are portable and are fully tested here. The POSIX shell layer
+    # (install.sh / checkin.sh / update.sh) and every Python module that
+    # imports fcntl at top level (micro, codec via micro, flowchart,
+    # command, arch_fleet) do NOT run natively on Windows, so their tests
+    # are excluded by design, not by failure. test_grid.py is the one
+    # Python test with no fcntl/POSIX dependency (Pillow + the built exe).
+    # The core's --keys hook degrades on Windows: no stty, so keys arrive
+    # line-buffered (Enter-terminated) instead of raw; the PTY test is
+    # cfg(unix) and compiles out. No continue-on-error: red means red.
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line endings (JSONL fixtures, include_str!)
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Pillow (pinned spec, same as install.sh)
+        run: pip install 'Pillow>=10.1,<12'
+      - name: Rust core (zero deps)
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Build grid renderer (zero crates) and render synthetic demo
+        run: |
+          rustc -O -o fleet-gif.exe main.rs
+          .\fleet-gif.exe examples/checkins.jsonl demo.gif 1797523500
+          $head = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\demo.gif"), 0, 6)
+          if ($head -ne 'GIF89a') { throw "grid demo is not GIF89a: $head" }
+      - name: Rust core demo smoke (synthetic fleet)
+        run: |
+          cargo run --release --manifest-path rust/Cargo.toml -- --demo demo-core.gif
+          $head = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\demo-core.gif"), 0, 6)
+          if ($head -ne 'GIF89a') { throw "core demo is not GIF89a: $head" }
+      - name: Python subset (grid only; fcntl modules excluded, see above)
+        run: |
+          $env:FLEET_GIF_BIN = "$PWD\fleet-gif.exe"
+          python tests/test_grid.py

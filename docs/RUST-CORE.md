@@ -4,16 +4,23 @@ Pure-Rust, **zero-dependency** modular core for fleet-gif: a single crate
 (`fleet-gif-core`, lib + bin) that steals the proven conventions of the
 existing `main.rs`/Python implementation — triage-first header, exact
 counts, frame 0 is the whole story, silence renders as a stall — and
-splits them into testable modules. It does not replace `main.rs` or the
-Python tools; it is the library-shaped version of the same ideas, plus
-adaptive layout and an opt-in keyboard hook.
+splits them into testable modules. Since v0.3 it is also the
+**default path where parity holds**: `render` / `checkin` / `watch`
+subcommands cover the grid's check-in → triage → GIF loop and add a
+live terminal view, while flowchart/arch boards, themes, micro
+wire, and command verbs stay in Python/`main.rs` (parity matrix
+below — gaps are named, not papered over).
 
 ```sh
 cd rust
 cargo test                                   # acceptance suite
-cargo run -- ../examples/checkins.jsonl /tmp/fleet.gif 1797523420
+cargo run -- render ../examples/checkins.jsonl /tmp/fleet.gif 1797523420
+cargo run -- ../examples/checkins.jsonl /tmp/fleet.gif 1797523420  # legacy form
 cargo run -- --demo /tmp/fleet.gif           # synthetic labelled fleet
 cargo run -- --demo /tmp/fleet.gif --keys    # opt-in stdin keyboard hook
+cargo run -- checkin demo render working "frames" --file /tmp/checkins.jsonl
+cargo run -- watch ../examples/checkins.jsonl --once --now 1797523420
+../watch.sh                                  # live TUI (docs/WATCH.md)
 ```
 
 ## Modules
@@ -21,7 +28,7 @@ cargo run -- --demo /tmp/fleet.gif --keys    # opt-in stdin keyboard hook
 | Module | Responsibility |
 |---|---|
 | `model` | `Lane`, `Status` (unknown fails visible), staleness (>15m yellow `S`, >60m hard-stale) |
-| `ingest` | Append-only JSONL check-ins, strict JSON object parser; latest per agent+lane wins (ts, then line order); malformed lines counted as header `En`, never fatal (contract below) |
+| `ingest` | Append-only JSONL check-ins, strict JSON object parser; latest per agent+lane wins (seq authority, else ts then line order); malformed lines counted as header `En`, never fatal (contract below) |
 | `triage` | Urgency rank (needs → failed → blocked → stale → working → done), exact header counts `!n Fn Bn Wn Dn Sn En`, header tiers (alert/warn/ok), `HHMMZ` stamp, triage signature |
 | `layout` | Adaptive geometry by lane count (below); widens for exact counts instead of clipping them; canvas hard-bounded (≤64 cells, ≤4096px wide) |
 | `font` | 5×5 bitmap glyphs, pixel-width measurement, truncation with visible `..` marker |
@@ -30,7 +37,9 @@ cargo run -- --demo /tmp/fleet.gif --keys    # opt-in stdin keyboard hook
 | `gif::frame` | Frames, dirty-rectangle deltas, connected-component split deltas, block serialization |
 | `gif` | GIF89a encode (looping, delta frames, disposal=1; `try_encode_animation` errors instead of panicking/truncating past u16) / decode (extensions, local tables, interlace, disposal 1/2/3 compositing, transparency; allocation-capped) |
 | `renderer` | Fleet → indexed canvas → animated GIF; status = shape + glyph + color, never color alone; folds past 64 lanes into summary cells |
-| `hook` | Opt-in terminal-stdin keyboard state machine + terminal restore guard |
+| `hook` | Opt-in terminal-stdin keyboard state machine + terminal restore guard (incl. polling raw mode for watch) |
+| `checkin` | Write side: name/status/note validation, JSON row escaping, monotonic-seq append + spool drain (caller holds flock) |
+| `watch` | Live TUI state + frame: exception focus, ack-confirm/assign-prompt modes, sanitized rendering, file-stamp polling, command.sh argv plans |
 
 ## Ingest contract (fail-visible)
 
@@ -49,6 +58,13 @@ Parsing is a strict JSON object parser, not substring extraction:
   (2100-01-01). Missing, quoted, fractional, exponent, boolean/null,
   zero/negative, millisecond-scale, and overflowing values are counted
   errors — never defaulted or coerced.
+- **`seq` is the latest-wins authority when present** (grid parity):
+  a plain integer in `0..=2^53-1`; when either row for a lane carries
+  `seq > 0` the higher seq wins and an equal-seq replay keeps the
+  first row, so a replayed older row never resurrects a lane whatever
+  its `ts` claims. Legacy rows fall back to `ts`, then line order.
+  Quoted/fractional/negative/oversized seq is malformed, never
+  coerced to 0 (the grid coerces; this core fails visible).
 - **Empty, garbage, and future-dated data render red.** An empty file
   is `E1`; malformed lines are `En`; a lane stamped >300s in the
   future (past clock-skew allowance) counts in `En`, ranks with
@@ -100,10 +116,14 @@ preserved. Small deltas stay exactly one frame per phase.
 ## Triage header tiers
 
 - **Alert** (red): a lane needs a human, a lane failed (unknown
-  statuses count as failed — fail-visible), the fleet is empty, or
-  the data is bad (ingest errors / future-dated lanes, header `En`).
-- **Warn** (yellow): blocked or stale working, with trustworthy data.
-- **Ok** (green): everything else.
+  statuses count as failed — fail-visible), the fleet is empty, the
+  data is bad (ingest errors / future-dated lanes, header `En`), or
+  the whole fleet has been silent >60m (newest check-in age — grid
+  `header_state` parity; flowchart/arch agree).
+- **Warn** (yellow): blocked, stale working, or fleet silent >15m,
+  with trustworthy data.
+- **Ok** (green): everything else. A done-only fleet last heard from
+  two hours ago is stale news, not an all-clear.
 
 Needs-human = double frame + `!` (waiting on you); blocked = pause
 bars + hatch (waiting on someone else); failed = X corners; stale =
@@ -148,9 +168,88 @@ the live display list before use. A PTY end-to-end test
 (`rust/tests/pty_hook.rs` + `pty_hook.py`) proves raw entry, `j`
 move, Ctrl-C quit, and tty-mode restore on a real pseudo-terminal.
 
+## CLI subcommands (default path)
+
+```sh
+fleet-gif-core render [checkins.jsonl] [out.gif] [now_epoch] [--frames N] [--demo] [--keys] [--state FILE]
+fleet-gif-core checkin <agent> <lane> <status> <note> [--file F] [--out GIF] [--now EPOCH] [--frames N] [--no-render]
+fleet-gif-core watch [checkins.jsonl] [--out GIF] [--command-sh PATH] [--from NAME] [--interval-ms N] [--now EPOCH] [--once] [--no-color] [--no-render]
+fleet-gif-core [checkins.jsonl] [out.gif] [now_epoch]   # legacy render, unchanged
+```
+
+- **`render`** is the legacy positional form with a name: full
+  render, atomic GIF write (temp sibling + fsync + rename), status
+  line with exact header counts. A check-ins file literally named
+  `render`/`checkin`/`watch` must be passed as `./render` etc.
+- **`checkin`** is `checkin.sh`'s loop in Rust: validate
+  agent/lane/status/note (name rule is command.py's stricter one),
+  append one row with monotonic `seq` under the **same
+  `.fleet-gif.lock` flock** — by re-executing itself under the
+  system `flock` (or the installer `bin/flock` shim beside the
+  fleet), argv only, never a shell — fsync file + directory, drain
+  `checkins.spool.jsonl` first in spool order (corrupt spool row →
+  visible `error/spool` failed row), then full-render the sibling
+  `fleet.gif`. Lock unavailable/timeout (`FLEET_LOCK_TIMEOUT`,
+  default 10s) spools the row and exits **3** — never dropped.
+  Spool append and drain rename-aside serialize on the same
+  `checkins.spool.lock` flock checkin.sh uses (D1 fix,
+  docs/STRESS.md), so shell and Rust writers cannot lose each
+  other's spooled rows. A poison spool row (bare `123`, empty
+  agent, duplicate keys, bool/float `ts`, invalid UTF-8) drains
+  as a visible `error/spool` failed row in both writers — it
+  never wedges the drain or drops the live check-in behind it —
+  and `checkin.sh` rejects an empty agent/lane up front.
+  The post-append render is freshness-guarded (K2): rendered
+  unlocked, renamed only if the input still matches the rendered
+  snapshot under the flock, re-rendered fresh on a change, with
+  a final render-under-lock fallback. An unlocked render must
+  never rename a stale GIF over a concurrent check-in's newer
+  one and bury its `needs_human`; `watch`'s sibling-GIF render
+  uses the same guard. (`checkin.sh`'s grid render already runs
+  under its flock.)
+  Render failure after a saved row records `.render-spool` debt and
+  exits **4**. Validation/usage exits **2**. Receipt names seq,
+  triage header, tier, and GIF bytes.
+- **`watch`** is the live terminal triage view (docs/WATCH.md):
+  poll-mtime refresh, `j`/`k` exception focus, confirm-gated
+  ack/assign delegated to `command.sh` as argv, sibling GIF kept
+  current, raw mode restored on quit/error/panic. `--once` prints
+  one plain frame for scripts and writes nothing.
+
+## Parity matrix (honest gaps)
+
+Grid = `main.rs` + `checkin.sh`; Python = flowchart/arch/command/
+micro/theme tools. "Parity" means same semantics, not same bytes.
+
+| Capability | Rust core | Grid / Python | Verdict |
+|---|---|---|---|
+| Triage header counts + order `! F B W D S E` + `HHMMZ` | exact, spaced (`!1 F1 …`) | exact, unspaced (`!1F1…`) | parity (spacing differs) |
+| Header tier incl. fleet silence >15m/>60m | alert/warn/ok as above | red/amber/green, same rules | parity |
+| Urgency sort bands + identity order in band | needs→failed→blocked→stale→working→done | same | parity |
+| Future-dated lane rank | ranks with failures (non-needs) | ranks by claimed status; header still red | Rust stricter |
+| Unknown status | kept as lane, counts failed, no `E` | error row synthesized, counts failed **and** `E` | counts differ in `E` |
+| Malformed row | counted `E`, no lane | error lane + `E` (also counts `F`) | counts differ in `F` |
+| Latest-wins | seq authority, else ts/line | seq authority, else ts | parity (bad seq: Rust malformed, grid coerces 0) |
+| Check-in append: lock/seq/fsync/spool/drain | yes (flock re-exec) | yes (checkin.sh) | parity; name rule stricter in Rust |
+| Check-in render | full render every time, frame 0 always current | micro-append when triage unchanged, else compact | Rust simpler, more bytes; no append debt model beyond `.render-spool` |
+| Display cap + folding | 64 cells, most-urgent individual + per-status summaries | 60 cells, exception-first weighted quota, done collapse >24, newest exception guaranteed individual | **gap**: >64 exceptions can fold in Rust GIF (watch shows all) |
+| Layout | adaptive cards/flowchart/clustered/heatmap | fixed grid geometry (theme-tunable) | different by design |
+| Frames/delays | 10 default (cap 60), 200cs + 50cs deltas | 4 frames, 120cs + 50cs | different by design |
+| Themes/presets/glyph overrides | dark palette only | 4 presets + theme.json (grid + Python) | **gap** |
+| Flowchart spec / arch map boards, mobile, PNG + alt sidecars | no | flowchart.py / arch_fleet.py | **gap** (Python stays) |
+| Micro/codec wire, `--micro` check-in | no | micro.py / codec.py / checkin.sh | **gap** |
+| Command verbs assign/ack/redirect/kill/poll/status | delegate to `command.sh` (watch ack/assign only) | command.py native | **gap** (no native verbs, no redirect/kill in watch) |
+| Live watch TUI | yes (`watch`/`watch.sh`) | no equivalent | Rust-only |
+| GIF decode/validate | yes (own decoder) | no | Rust-only |
+
+Default-path rule: use Rust `checkin`/`render`/`watch` for the
+grid loop; keep Python for boards/themes/micro/commands. Nothing
+here claims the human 3-second test — it is not yet run
+(docs/THREE-SECOND-TEST.md).
+
 ## Acceptance (measured)
 
-`cargo test` — 22 tests, all passing, covering: zero dependencies
+`cargo test` — 35 tests, all passing, covering: zero dependencies
 (manifest asserted empty), GIF roundtrip through the crate's own
 decoder with per-frame composite equality, decoding the foreign
 `assets/demo.gif`, LZW dictionary-reset roundtrip, dirty-rect/no-op/
@@ -162,7 +261,16 @@ source guards, PTY hook end-to-end, ingest latest-wins + strict
 duplicate/nested/escaped-key rejection + `ts` validation +
 empty/future/garbage-red, scale folding at 65/128/1,000/100,000
 lanes with bounded canvas, decoder min-code/allocation guards,
-forced modes/selection.
+forced modes/selection, fleet-silence tiers, seq-authority ingest,
+checkin validation/row roundtrip/spool drain, CLI render/checkin/
+watch-once end-to-end, concurrent check-ins (8 processes, seqs
+1..8 unique under flock), lock-timeout spool (exit 3) then drain,
+watch exception focus + ack-confirm/assign-prompt state machine,
+watch frame sanitization (no escape injection), command argv
+plans, file-stamp change detection, terminal-guard panic-unwind
+restore, and a PTY watch end-to-end (header, exception focus,
+poll refresh, ack/assign argv against a fake command.sh, q quit,
+tty restore).
 
 Sizes (10 phases; reproduce with `cargo run --example size_table`).
 Fleet mix is labelled: statuses cycle
@@ -193,8 +301,9 @@ with Pillow (format, frame count, delays, tile rects) and visually
 ## Non-goals / not yet
 
 - No theme files/presets, no micro-append to an existing GIF file, no
-  flowchart-spec input — those live in `main.rs`/Python today; this
-  crate is the core, not a replacement binary.
+  flowchart-spec input, no native command verbs — those live in
+  `main.rs`/Python today (parity matrix above). This crate is the
+  default path for the grid loop, not a replacement for the boards.
 - No global keyboard hook, ever, by default (above).
-- Release-profile size/speed not benchmarked; GIF byte counts above
-  are profile-independent, timings are not claimed.
+- Release-profile size/speed not benchmarked here; GIF byte counts
+  above are profile-independent, timings are not claimed.

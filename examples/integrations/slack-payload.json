@@ -1,0 +1,29 @@
+{
+  "blocks": [
+    {
+      "text": {
+        "emoji": false,
+        "text": "fleet ALERT !1F1B1W2D2",
+        "type": "plain_text"
+      },
+      "type": "header"
+    },
+    {
+      "text": {
+        "text": "NEEDS-HUMAN demo/publish — synthetic example license decision\nFAILED demo/predict — synthetic example greedy dead end\nBLOCKED demo/fanout — synthetic example paths truncated",
+        "type": "mrkdwn"
+      },
+      "type": "section"
+    },
+    {
+      "elements": [
+        {
+          "text": "1 needs-human, 1 failed, 1 blocked, 2 working, 2 done",
+          "type": "mrkdwn"
+        }
+      ],
+      "type": "context"
+    }
+  ],
+  "text": "fleet ALERT !1F1B1W2D2 (1 needs-human, 1 failed, 1 blocked, 2 working, 2 done)\nNEEDS-HUMAN demo/publish — synthetic example license decision\nFAILED demo/predict — synthetic example greedy dead end\nBLOCKED demo/fanout — synthetic example paths truncated"
+}

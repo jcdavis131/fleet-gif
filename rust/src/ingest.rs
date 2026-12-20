@@ -29,6 +29,13 @@
 //!   but fails visible at triage time (see `model::Lane::is_future`).
 //! - An empty document (no check-in lines at all) is one ingest error,
 //!   so an empty fleet renders red with `E1`, never green "all clear".
+//! - `seq`, when present, must be a plain integer in `0..=2^53-1`
+//!   (exact in every consumer, incl. JS; same cap as command.py).
+//!   Latest-wins is grid-parity: when either row for a lane carries
+//!   `seq > 0`, the higher seq wins and an equal-seq replay keeps the
+//!   first row; legacy rows (no seq) fall back to `ts`, then line
+//!   order. A quoted/fractional/negative/oversized seq is malformed,
+//!   never coerced to 0 (the grid coerces; this core fails visible).
 
 use crate::model::{Fleet, Lane, Status};
 use std::collections::HashMap;
@@ -41,6 +48,9 @@ pub const MAX_TS: i64 = 4_102_444_800;
 /// Per-line byte cap. Check-in notes are short labels; a longer line is
 /// corrupt or hostile and is counted, not allocated into the fleet.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Largest accepted `seq`: 2^53-1, exact in JS consumers too.
+pub const MAX_SEQ: i64 = (1 << 53) - 1;
 
 /// Maximum JSON nesting depth for unknown-field values.
 const MAX_DEPTH: usize = 32;
@@ -325,9 +335,11 @@ pub fn int_field(line: &str, key: &str) -> Option<i64> {
 
 /// Parse one check-in line. `agent`, `lane`, `status` are required
 /// non-empty strings, `ts` is a required integer in `1..=MAX_TS`,
-/// `note` defaults empty but must be a string when present. Anything
+/// `note` defaults empty but must be a string when present, `seq`
+/// when present must be a plain integer in `0..=MAX_SEQ`. Anything
 /// else is a malformed line (`None`, counted by [`parse_jsonl`]).
-pub fn parse_line(line: &str, seq: u64) -> Option<Lane> {
+/// `ord` is the caller's line number (legacy tiebreak).
+pub fn parse_line(line: &str, ord: u64) -> Option<Lane> {
     let fields = parse_object(line)?;
     let req_str = |key: &str| match top(&fields, key) {
         Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -345,6 +357,11 @@ pub fn parse_line(line: &str, seq: u64) -> Option<Lane> {
         Some(Value::Int(n)) if (1..=MAX_TS).contains(n) => *n,
         _ => return None,
     };
+    let seq = match top(&fields, "seq") {
+        None => 0,
+        Some(Value::Int(n)) if (0..=MAX_SEQ).contains(n) => *n as u64,
+        Some(_) => return None,
+    };
     Some(Lane {
         agent,
         lane,
@@ -352,6 +369,7 @@ pub fn parse_line(line: &str, seq: u64) -> Option<Lane> {
         note,
         ts,
         seq,
+        ord,
     })
 }
 
@@ -371,12 +389,18 @@ pub fn parse_jsonl(text: &str) -> Fleet {
         match parse_line(line, i as u64) {
             Some(lane) => {
                 let key = (lane.agent.clone(), lane.lane.clone());
-                match latest.get(&key) {
-                    // Latest wins: newer ts, or same ts later line.
-                    Some(old) if (old.ts, old.seq) > (lane.ts, lane.seq) => {}
-                    _ => {
-                        latest.insert(key, lane);
-                    }
+                // Latest wins, grid parity: seq is authority when
+                // either row carries one (higher seq wins; an
+                // equal-seq replay keeps the first row, so history
+                // cannot be rewritten by re-appending a seq). Legacy
+                // rows: newer ts, or same ts later line.
+                let replace = match latest.get(&key) {
+                    None => true,
+                    Some(old) if lane.seq > 0 || old.seq > 0 => lane.seq > old.seq,
+                    Some(old) => (lane.ts, lane.ord) > (old.ts, old.ord),
+                };
+                if replace {
+                    latest.insert(key, lane);
                 }
             }
             None => errors += 1,

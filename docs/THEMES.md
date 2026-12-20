@@ -9,6 +9,31 @@ Preset parity between Rust and Python is test-enforced (`tests/test_theme.py`).
 vermillion/pink, distinguishable under common color-vision deficiencies) ·
 `high-contrast` (black bg, saturated status colors, white borders/text).
 
+## Gallery + example themes (v0.3)
+
+[examples/themes/](../examples/themes/README.md) renders one synthetic
+fleet (`assets/demo-checkins.jsonl`, `!2 F1 B2 W6 D25`, done collapsed)
+in every preset plus four JSON-only example themes — usable today via
+`--theme examples/themes/<name>.json`, no code change:
+
+| file | base | character |
+|---|---|---|
+| `hero.json` | dark | README/docs hero: working `#1e7a3c`, done `#33507e` muted so exceptions (default hex, unchanged) pop; ink-on-working contrast 3.0→4.8, ink-on-done 5.5→7.2 |
+| `terminal.json` | dark | phosphor green `#c8f7c5` on `#0a0f0a`, amber blocked, violet failed |
+| `midnight.json` | dark | deep indigo `#0b1026`, softer working/done |
+| `paper.json` | light | warm cream `#f7f2e7`, ink `#26221a`, for print/docs embeds |
+
+These are deliberately **not** registered presets: adding a preset name
+needs `theme.py` + `main.rs` in parity (`tests/test_theme.py`), which is
+a code change, not a gallery addition. Until then `--theme terminal`
+fails loud (unknown preset) and the file path is the invocation. All
+eight gallery files pass `theme.py` validation (ink/bg contrast
+14.2–21.0 measured, status colors pairwise distinct, glyphs distinct)
+and pin the same grid geometry (`grid_cols 4, grid_cell_w 48,
+grid_cell_h 28`) so renders compare like with like; preset colors in
+`dark/light/colorblind/high-contrast.json` are unchanged from the
+built-ins. Rationale + proxy metrics: [VISUAL.md](VISUAL.md).
+
 ## Pick a theme (precedence: CLI > env > file > dark)
 ```sh
 ./fleet-gif --theme colorblind checkins.jsonl fleet.gif

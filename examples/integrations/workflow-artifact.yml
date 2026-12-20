@@ -1,0 +1,35 @@
+# Synthetic example caller workflow: render + artifact, read-only token.
+# Copy to .github/workflows/fleet.yml in YOUR repo. Pin the action to a
+# full commit SHA in real use; @v0.3 here is a placeholder tag.
+name: fleet
+on:
+  push:
+    paths: ["checkins.jsonl"]
+  schedule:
+    - cron: "*/30 * * * *" # freshness: stale lanes surface even if nobody pushes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-gif
+  cancel-in-progress: false
+
+jobs:
+  fleet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: fleet
+        uses: jcdavis131/fleet-gif@v0.3
+        with:
+          checkins: checkins.jsonl
+          output-gif: fleet.gif
+          badge: fleet-badge.svg
+          # commit-back defaults to "false": artifact only, no writes.
+      - name: Gate on triage (optional, caller's choice)
+        if: steps.fleet.outputs.state == 'ALERT'
+        run: |
+          echo "::warning::fleet ALERT ${{ steps.fleet.outputs.label }}"
+          # Add your own paging/notification step here if you want one.

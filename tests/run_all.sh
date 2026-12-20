@@ -14,4 +14,7 @@ python3 tests/test_command.py
 python3 tests/test_mobile_a11y.py
 python3 tests/test_scale_3sec.py
 python3 tests/test_install.py
+python3 tests/test_sync.py
+python3 tests/test_integrations.py
+python3 tests/test_stress.py
 echo "ALL PASS"

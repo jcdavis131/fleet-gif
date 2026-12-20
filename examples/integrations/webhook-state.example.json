@@ -1,0 +1,10 @@
+{
+  "signature": [
+    "demo/fanout:blocked",
+    "demo/predict:failed",
+    "demo/publish:needs_human"
+  ],
+  "signature_sha256": "1d44950032ecc20c33cc3f30319ee7e260920260946fd3e7e48d342c5da174e5",
+  "updated_at": 1797523500,
+  "version": 1
+}

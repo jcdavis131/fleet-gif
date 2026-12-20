@@ -1,0 +1,5 @@
+{"agent":"worker-1","lane":"ingest","status":"working","note":"synthetic example shard 3","ts":1735687800,"host":"host-a","seq":1,"host_seq":1,"hash":"75460ded26e2c7206f1aa91198341b4fcc47fcc17e536241d5cfa5b3aa4989f0"}
+{"agent":"worker-1","lane":"ingest","status":"blocked","note":"synthetic example b sees a block","ts":1735688400,"host":"host-b","seq":2,"host_seq":1,"hash":"da8b58c879ded9870db6c1d571343d6b09cf0c5576ea62b62e6a93a81f32c9fc"}
+{"agent":"worker-1","lane":"ingest","status":"done","note":"synthetic example 2100 labels","ts":1735688700,"host":"host-a","seq":3,"host_seq":2,"hash":"3ac39dcd27dad321e0205fa1165888583bf2655d51f57ffb4171950e37bcc322"}
+{"agent":"worker-2","lane":"render","status":"working","note":"synthetic example frames","ts":1735689000,"host":"host-b","seq":4,"host_seq":2,"hash":"e0032091a0dd504ea4cd3f48e2b3728c5bb1416975e77c0dd18da397eb8381c0"}
+{"agent":"worker-3","lane":"publish","status":"needs_human","note":"synthetic example license decision","ts":1735689300,"host":"host-c","seq":5,"host_seq":1,"hash":"4e25a47fa3cae7da498e84ff11cea305e88c7514db36a8afc984258a56711a10"}

@@ -1,0 +1,7 @@
+{"agent":"demo","lane":"ingest","status":"done","note":"synthetic example 2100 labels","ts":1797523000,"seq":1}
+{"agent":"demo","lane":"curate","status":"working","note":"synthetic example student training","ts":1797523060,"seq":2}
+{"agent":"demo","lane":"agreement","status":"done","note":"synthetic example 87 pct","ts":1797523120,"seq":3}
+{"agent":"demo","lane":"spec","status":"working","note":"synthetic example next lane","ts":1797523180,"seq":4}
+{"agent":"demo","lane":"fanout","status":"blocked","note":"synthetic example paths truncated","ts":1797523240,"seq":5}
+{"agent":"demo","lane":"publish","status":"needs_human","note":"synthetic example license decision","ts":1797523300,"seq":6}
+{"agent":"demo","lane":"predict","status":"failed","note":"synthetic example greedy dead end","ts":1797523360,"seq":7}

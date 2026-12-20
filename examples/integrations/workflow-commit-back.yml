@@ -1,0 +1,34 @@
+# Synthetic example caller workflow: render + commit GIF/badge back so a
+# README embed stays current. Copy to .github/workflows/fleet.yml in YOUR
+# repo. Pin the action to a full commit SHA in real use; @v0.3 here is a
+# placeholder tag.
+#
+# Loop safety: the default commit message carries [skip ci], and the
+# paths filter below only triggers on checkins.jsonl, so the bot commit
+# (fleet.gif + fleet-badge.svg only) does not retrigger this workflow.
+name: fleet
+on:
+  push:
+    branches: [main]
+    paths: ["checkins.jsonl"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # required only because commit-back is on
+
+concurrency:
+  group: fleet-gif
+  cancel-in-progress: false
+
+jobs:
+  fleet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jcdavis131/fleet-gif@v0.3
+        with:
+          checkins: checkins.jsonl
+          output-gif: fleet.gif
+          badge: fleet-badge.svg
+          commit-back: "true"
+          # commit-message defaults to "chore: update fleet.gif [skip ci]"

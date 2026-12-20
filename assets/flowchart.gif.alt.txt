@@ -1,0 +1,25 @@
+EXAMPLE PIPELINE architecture flowchart (synthetic)
+Triage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T15:24:11Z.
+Needs attention first:
+- Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)
+- Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)
+- Fanout [fan] blocked: 5.4k pages; scaling 2.05x (stage CURATE)
+Stages in reading order:
+SOURCE:
+- Ingest [ing] done: 2100 labels; gate: dedup
+- Index sample [idx] done: 80 units; stratified
+- Expert panel [exp] done: 10/10 shape; 0/10 scale as-is
+CURATE:
+- Agreement audit [oa] done: 87% vs 85; gate PASS (example)
+- Student cascade [cur] working: training; kill (85
+- Fanout [fan] blocked: 5.4k pages; scaling 2.05x
+PUBLISH:
+- Repo readiness [pub] needs_human: staged; license decision
+- Paper draft [pap] working: drafted; do not submit yet
+- Predict lane [prd] failed: greedy; dead end (example)
+SESSIONS:
+- Main chat [main] working: always-on; chief
+- Side chat [side] working: semi-permanent; brainstorm
+- Voice call [voice] working: live; decisions
+- Fleet lanes [fleet] done: micro wire; done-)next
+Legend: N=needs_human, F=failed, B=blocked, W=working, D=done. Status is also written in words on every cell; color is never the only signal.

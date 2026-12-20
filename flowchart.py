@@ -821,10 +821,19 @@ def stack_update(spec, gif_path, wire, status, metric=None, seq=None,
     try:
         lock = _lock(gif_path, timeout=float(os.environ.get("FLEET_LOCK_TIMEOUT", "10")))
     except TimeoutError:
-        with open(gif_path + ".spool.jsonl", "a") as fh:
-            fh.write(json.dumps({"wire": wire, "status": status, "metric": metric,
-                                 "seq": seq, "ts": int(time.time())}) + "\n")
-            fh.flush(); os.fsync(fh.fileno())
+        # Spool flock serializes concurrent spool appends (D1 pattern,
+        # docs/STRESS.md); this spool has no drainer yet, so the row
+        # waits in the file for manual replay -- never dropped.
+        lfd = os.open(gif_path + ".spool.lock", os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            try: fcntl.flock(lfd, fcntl.LOCK_EX)
+            except OSError: pass
+            with open(gif_path + ".spool.jsonl", "a") as fh:
+                fh.write(json.dumps({"wire": wire, "status": status, "metric": metric,
+                                     "seq": seq, "ts": int(time.time())}) + "\n")
+                fh.flush(); os.fsync(fh.fileno())
+        finally:
+            os.close(lfd)
         raise SystemExit(f"lock timeout: update spooled to {gif_path}.spool.jsonl, not dropped")
     try:
         state_path = gif_path + ".state.json"

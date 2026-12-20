@@ -3,16 +3,23 @@
 **Your whole agent fleet in one tiny animated GIF. No server, no daemon,
 no account, no network. Silence renders as a stall, never as progress.**
 
-![fleet grid demo — triage header: 1 needs-human, 1 failed, 1 blocked, 3 working, 2 done](assets/demo.gif)
+![Synthetic fleet grid demo, 36 lanes: triage header 2 needs-human, 1 failed, 2 blocked, 6 working, 25 done; exception cells first, 25 done collapsed to one cell](assets/demo.gif)
 
-*First frame is the whole story: header counts (`!1 F1 B1 W3 D2`),
-urgency-sorted cells, exceptions first. Red header = act now.*
+*First frame is the whole story: header counts (`!2 F1 B2 W6 D25`),
+urgency-sorted cells, exceptions own the top row, 25 done lanes
+collapse to one muted cell. Red header = act now.*
 
-![Mobile flowchart board: triage header with needs, failed, blocked, working and done counts, then one large-text cell per component in urgency order](assets/flowchart.gif)
+![Mobile flowchart board (synthetic example): triage header 1 needs-human, 1 failed, 1 blocked, 5 working, 5 done, then one large-text cell per component in stage order](assets/flowchart.gif)
 
-> Demo GIFs above are synthetic examples (`examples/`), labelled as such
-> (`assets/demo.gif` renders `examples/checkins.jsonl` at a fixed
-> timestamp). Real fleets generate their own from real check-ins.
+> Demo GIFs above are synthetic, labelled as such.
+> `assets/demo.gif` renders the synthetic 36-lane fleet in
+> `assets/demo-checkins.jsonl` at a fixed timestamp, shown at 3×
+> nearest-neighbour for README legibility (native render 202×106;
+> upscaling adds no information — real fleet GIFs are native size).
+> `assets/flowchart.gif` is the synthetic `examples/flowchart.spec.json`
+> board, mobile 400 px, 42,843 B, with alt-text sidecars
+> (`assets/flowchart.gif.alt.txt`). Real fleets generate their own
+> from real check-ins. Design notes: [docs/VISUAL.md](docs/VISUAL.md).
 
 Agent fleets fail by invisibility: stalled lanes, silent blocks, and
 "needs a human" asks buried in chat. fleet-gif makes the fleet one
@@ -59,8 +66,10 @@ glanceable image:
   mistakes by appending, never by editing history.
 - **Updates are micro-frames when triage is unchanged.** A same-triage
   check-in appends only two small GIF sub-rectangles (header strip +
-  changed cell, disposal=keep) before the trailer: **+357–498 bytes
-  measured** (12–6,000 lanes, below), no full redraw, and the GIF plays
+  changed cell, disposal=keep) before the trailer: **+357–554 bytes
+  measured** (12–6,000 lanes across mixes, below; append bytes peak
+  at intermediate header-label lengths, not at max scale), no full
+  redraw, and the GIF plays
   back as the fleet evolving. A triage-changing check-in compacts
   instead: full re-render of the cap-bounded file (5.6–27.9 KB
   measured), growth ~0, frame 0 current. That rewrite is the honest
@@ -77,6 +86,51 @@ glanceable image:
   2.1-token form exists but drops fields (lossy); do not headline it.
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## What's new in v0.3
+
+- **Watch** (`./watch.sh`): live terminal triage — same header,
+  urgency order, and stale rules as the GIF, keyboard focus on
+  exceptions, ack/assign via command verbs, `--once` plain frame
+  for scripts. No daemon; polls the JSONL while focused.
+  See [docs/WATCH.md](docs/WATCH.md).
+- **Rust check-in**: `fleet-gif-core checkin` reaches parity with
+  `checkin.sh` (validate, flock, monotonic seq, spool + drain,
+  render) in the zero-dependency core — on POSIX. It is **not** a
+  native-Windows check-in path today: locking re-executes under the
+  `flock` program, which Windows does not ship, so a native Windows
+  check-in spools instead of appending (never dropped, never
+  appended). Likewise live `watch`/`--keys` need `stty`, absent on
+  Windows (`watch --once` works). See [docs/RUST-CORE.md](docs/RUST-CORE.md)
+  and the Windows section of [docs/INSTALL.md](docs/INSTALL.md).
+- **Spool race fixed (D1)**: spool append and drain now serialize
+  on a dedicated spool flock in both `checkin.sh` and the Rust
+  core; a 48-job spool-forcing burst loses zero rows, including
+  `needs_human`, asserted strictly in `tests/test_stress.py`.
+  See [docs/STRESS.md](docs/STRESS.md).
+- **Multi-host sync** (`sync.py`): per-host HMAC-signed, hash-chained
+  append-only segments, deterministic verify + merge into the same
+  triage view. Tamper/forgery evidence, not public-key identity;
+  transport is yours (git/rsync/shared folder), no network code.
+  See [docs/SYNC.md](docs/SYNC.md).
+- **Integrations**: GitHub Action (`action.yml`, render + badge +
+  job summary, commit-back opt-in), offline badge SVG, and
+  Slack/Discord webhook (dry-run default, posts only on change
+  into an alertable state). See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
+- **Themes gallery**: 8 presets rendered on the same synthetic
+  36-lane fleet (`examples/themes/`, incl. new `hero`, `terminal`,
+  `midnight`, `paper`), contrast-checked. See [docs/THEMES.md](docs/THEMES.md).
+- **Stress suite**: seeded 100/1,000/6,000-lane fleets, frame-0 OCR
+  vs ground truth, exception quota, deep history, concurrent
+  bursts — wired into `tests/run_all.sh` with sync + integrations.
+  Honest append range corrected to +357–554 B (D2).
+- **Install, honestly**: clone + `./install.sh` (macOS/Linux) is
+  live today; Homebrew tap and crates.io are prepared, **not
+  published yet**. Windows CI runs the grid renderer + Rust core
+  test suite only; the shell layer stays POSIX, and native Windows
+  has no `flock`/`stty`, so Rust check-in spools rather than appends
+  and live watch/`--keys` are unavailable there (`--once` works).
+  Full product on Windows = WSL. See [docs/INSTALL.md](docs/INSTALL.md).
 
 ## What's new in v0.2
 
@@ -102,14 +156,19 @@ glanceable image:
   flowchart/clustered/heatmap layouts, dirty-rect delta GIF, opt-in
   terminal keyboard hook (no global hook). See [docs/RUST-CORE.md](docs/RUST-CORE.md).
 - **Scale to 100+ lanes**: 60-cell display cap, exception-first quota,
-  per-band exact-count summaries, same-triage appends +421–498 B at
-  150–6,000 lanes (synthetic fleets, measured below).
+  per-band exact-count summaries, same-triage appends +357–554 B
+  measured at 12–6,000 lanes (synthetic fleets, measured below).
 
 ## Quickstart (60 seconds)
 
-Requirements: Linux tested; macOS supported by design (POSIX sh +
-`flock` shim) but **not yet verified on Mac hardware**; Windows
-untested. `rustc` (grid, zero crates), Python 3.8+; Pillow only for
+Requirements: Linux + macOS CI-tested (macOS via the installer's
+`flock` shim). Windows CI covers the grid renderer + Rust core only;
+the POSIX shell layer (`install.sh`/`checkin.sh`) does not run
+natively on Windows, and neither do the `flock`-locked Rust check-in
+append (it spools) or `stty`-based live watch/`--keys` — see
+[docs/INSTALL.md](docs/INSTALL.md) for
+exactly what installs where, including what is **not published yet**
+(Homebrew tap, crates.io). `rustc` (grid, zero crates), Python 3.8+; Pillow only for
 flowchart/board (missing Pillow = grid-only, installer warns).
 `install.sh` checks all of this, builds the renderer, seeds
 `micro-lanes.json`, and smoke-tests — no sudo, safe to re-run
@@ -198,7 +257,7 @@ decisions/blockers/failures reach the human, in words.
 
 | operation | cost | vs alternative |
 |---|---|---|
-| same-triage check-in (`checkin.sh`) | +357 B GIF median (12 lanes), +498 B (150), +452 B (1,000), +421 B (6,000); ~93–133 B JSONL | prose status msg ~71 B / 19 tok, no state |
+| same-triage check-in (`checkin.sh`) | +357 B GIF median (12 lanes), +498 B (150), +452 B (1,000), +421 B (6,000); seeded stress mixes +480 B (100), **+533 B (1,000)**, +399 B (6,000), probe max +554 B — honest range **+357–554 B**, under the 650 B kill line; ~93–133 B JSONL | prose status msg ~71 B / 19 tok, no state |
 | triage-changing check-in | compaction: growth ~0 B, rewrites whole file — 5.6 KB (12 lanes), 27.9 KB (150), 26.4 KB (6,000) | stale frame 0 (the thing compaction prevents) |
 | grid full render CPU | ~5 ms (12 lanes), ~17 ms (150), ~41 ms (6,000) | — |
 | flowchart update (840×686, 40 cells) | 2,095–2,249 B (2.8–3.0% of base), 32–93 ms | full rewrite 76,156 B, 463 ms (~36×) |
@@ -259,7 +318,9 @@ Custom colors, cell size/cols/gap, header on/off, status glyphs — see
   Header counts are exact when the header is shown (default); hiding
   the header hides them. Cell index numbers cover the 60-cell display.
 - Concurrent check-ins serialize with `flock`; lock timeout/missing
-  flock spools the row (`checkins.spool.jsonl`, exit 3), never drops it.
+  flock spools the row (`checkins.spool.jsonl`, exit 3), never drops
+  it. Spool append vs drain serialize on `checkins.spool.lock`
+  (v0.3 D1 fix, strict stress-tested; docs/STRESS.md).
   macOS has no system `flock`: `install.sh` installs a python3 fcntl
   shim (`bin/flock`) and `bin/fleet-checkin` puts it on PATH.
 - Flowchart header title doesn't restack (rollup patch + cell only);
@@ -277,6 +338,13 @@ arch_fleet.py      pipeline board from a map + live check-ins (full render)
 micro.py           v1 byte-minimal micro-language + lane registry
 codec.py           v2 token-minimal wire + task grammar + dictionary
 bench_tokens.py    reproducible bytes/tokens benchmark (seeded corpus)
+bench_stress.py    seeded 100/1,000/6,000-lane stress + burst bench
+watch.sh           live terminal triage (Rust core watch)
+sync.py            multi-host signed segments: sign/verify/merge
+action.yml         GitHub Action: render + badge + summary
+integrations/      badge SVG + Slack/Discord webhook (dry-run default)
+rust/              zero-dependency Rust core (render/checkin/watch)
+packaging/         Homebrew + crates.io prep (not published yet)
 examples/          synthetic check-ins, flowchart spec, arch map
 examples/adapters/ Claude/Codex/Hermes/Muse snippets + wrap.sh
 tests/             hermetic tests (synthetic state, scratch dirs)
@@ -290,7 +358,7 @@ Healthchecks.io (dead-man switches), OpenTelemetry + Langfuse
 (traces/evals), tmux/agent status bars, and CI badges all solve
 adjacent problems with servers, SDKs, or terminal UI. fleet-gif's
 niche is narrower: a serverless, file-shaped triage image updated by
-~360–500-byte partial GIF frames (compaction on triage change),
+~360–560-byte partial GIF frames (compaction on triage change),
 readable anywhere an image renders.
 It does not page or trace; command verbs are cooperative requests on a trusted single host, not dispatch. See
 [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).

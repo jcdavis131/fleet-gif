@@ -5,9 +5,13 @@
 //! stale (`Sn`), plus errors (`En`: malformed ingest lines *and*
 //! future-dated lanes) and a `HHMMZ` freshness stamp.
 //! Tier colors: red = a human is needed, a lane failed, the fleet is
-//! empty, or the data itself is bad (ingest errors / future stamps) —
-//! garbage never renders as a calm yellow/green; yellow = blocked or
-//! stalled; green = all clear with trustworthy data.
+//! empty, the data itself is bad (ingest errors / future stamps), or
+//! the whole fleet has been silent >60m — garbage and silence never
+//! render as a calm yellow/green; yellow = blocked, stalled, or the
+//! fleet silent >15m; green = all clear with trustworthy, fresh data.
+//! The fleet-silence rules are grid parity (`main.rs` header_state,
+//! flowchart.py/arch_fleet.py agree): a done-only fleet last heard
+//! from two hours ago is stale news, not an all-clear.
 
 use crate::model::{Fleet, Lane, Status};
 
@@ -64,18 +68,30 @@ impl Tier {
     }
 }
 
+/// Newest check-in stamp in the fleet, if any lane exists.
+pub fn newest_ts(fleet: &Fleet) -> Option<i64> {
+    fleet.lanes.iter().map(|l| l.ts).max()
+}
+
 pub fn tier(fleet: &Fleet, now: i64) -> Tier {
     let k = counts(fleet, now);
-    // Empty, garbage, and future-dated data are red, not calm: there
-    // is no trustworthy "all clear" to report.
+    // Fleet silence (grid parity): newest check-in age drives the
+    // tier even when every lane is done — old news is not all-clear.
+    let silence = newest_ts(fleet).map(|newest| now.saturating_sub(newest));
+    // Empty, garbage, future-dated, and long-silent data are red, not
+    // calm: there is no trustworthy "all clear" to report.
     if fleet.is_empty()
         || k.needs_human > 0
         || k.failed > 0
         || k.future > 0
         || fleet.ingest_errors > 0
+        || silence.is_some_and(|age| age > crate::model::HARD_STALE_AFTER_SECS)
     {
         Tier::Alert
-    } else if k.blocked > 0 || k.stale > 0 {
+    } else if k.blocked > 0
+        || k.stale > 0
+        || silence.is_some_and(|age| age > crate::model::STALE_AFTER_SECS)
+    {
         Tier::Warn
     } else {
         Tier::Ok
@@ -103,6 +119,13 @@ pub fn rank(lane: &Lane, now: i64) -> u8 {
         Status::Working => 4,
         Status::Done => 5,
     }
+}
+
+/// Exception = needs a human, failed/unknown/future, blocked, or
+/// stale working (rank <= 3). The watch TUI's j/k focus and the
+/// triage-only filter both walk exactly this set.
+pub fn is_exception(lane: &Lane, now: i64) -> bool {
+    rank(lane, now) <= 3
 }
 
 /// Lanes in display order: urgency band, then identity (agent, lane)

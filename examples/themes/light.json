@@ -1,0 +1,10 @@
+{
+ "layout": {
+  "grid_cell_h": 28,
+  "grid_cell_w": 48,
+  "grid_cols": 4,
+  "grid_gap": 2,
+  "grid_header_h": 14
+ },
+ "preset": "light"
+}

@@ -14,10 +14,10 @@ adding a server, auth, and another format to feed.
 
 So we built fleet-gif: the whole fleet as one tiny animated GIF.
 
-![fleet grid demo — triage header: 1 needs-human, 1 failed, 1 blocked, 3 working, 2 done](../assets/demo.gif)
+![Synthetic fleet grid demo, 36 lanes: triage header 2 needs-human, 1 failed, 2 blocked, 6 working, 25 done; exception cells first, 25 done collapsed to one cell](../assets/demo.gif)
 
 - Triage first: frame 0 is the whole story — header counts
-  (`!1 F1 B1 W3 D2` + freshness stamp), cells urgency-sorted,
+  (`!2 F1 B2 W6 D25` + freshness stamp), cells urgency-sorted,
   exceptions first. Blocked ≠ needs-human by shape, not just color:
   double frame + `!` means waiting on you, pause bars mean waiting
   on someone else, X is failed, dotted `S` is stale.
@@ -31,7 +31,7 @@ So we built fleet-gif: the whole fleet as one tiny animated GIF.
 - State is one append-only JSONL file. The GIF is just a view.
 - A same-triage check-in appends two partial GIF frames (header +
   changed cell, disposal=keep) before the trailer: ~357 bytes at
-  12 lanes (+421–498 B at 150–6,000 lanes), no full redraw, and
+  12 lanes (+357–554 B measured at 12–6,000 lanes across mixes), no full redraw, and
   frame 0's triage is still exact because it did not change. A
   triage-changing check-in (header counts or color move) compacts
   instead: full re-render of the cap-bounded file (5.6–27.9 KB
@@ -87,8 +87,9 @@ https://github.com/jcdavis131/fleet-gif
 
 - ~357 B same-triage check-in append: docs/BENCHMARKS.md §1
   (+357 B median, 353–362 B, 30 same-band appends, 12-lane
-  synthetic fleet, re-measured 2026-12-19); +421–498 B at
-  150–6,000 lanes and triage-change compaction (growth ~0,
+  synthetic fleet, re-measured 2026-12-19); +357–554 B across
+  12–6,000-lane mixes (seeded stress +533 B at 1,000, 2026-12-20);
+  triage-change compaction (growth ~0,
   rewrites 5.6 KB at 12 lanes to 27.9 KB at 150): README
   "Measured overhead" table. Never claim every check-in appends —
   triage-changing check-ins compact. No wall-time claim in this

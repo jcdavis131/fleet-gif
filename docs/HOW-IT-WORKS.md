@@ -361,7 +361,7 @@ yellow. That asymmetry is the main freshness limit of append mode.
 
 ### 3.6 `checkin.sh` / `update.sh`
 
-`checkin.sh` is POSIX sh (~86 lines): optional `--micro` decode
+`checkin.sh` is POSIX sh (~150 lines): optional `--micro` decode
 (via `micro.py`); status whitelist, agent/lane charset
 `[A-Za-z0-9._/-]` ≤64 chars, no `..`, note ≤1024 chars (exit 2,
 nothing appended); `flock` on `.fleet-gif.lock` (10 s timeout)
@@ -369,7 +369,11 @@ serializing the JSONL append + GIF read-modify-write so concurrent
 agents can't lose frames. Lock timeout or missing `flock` **spools**
 the row to `checkins.spool.jsonl` (exit 3, never dropped; macOS
 gets a python3 `fcntl` shim from `install.sh`); the next successful
-check-in drains the spool first, seqs in spool order. The append
+check-in drains the spool first, seqs in spool order. Spool append
+and drain rename-aside serialize on a dedicated `checkins.spool.lock`
+flock (a bare rename-drain loses rows opened before the rename —
+docs/STRESS.md D1); orphaned `checkins.spool.draining.*` files from
+a crashed drainer drain first. The append
 itself is a `python3` heredoc: monotonic `seq` under the lock,
 JSON-escaped note, `fsync` before the render. Build renderer if
 missing/stale (`rustc` from PATH or `~/.cargo/bin`); optional
@@ -577,7 +581,7 @@ chat archaeology to triage.
 | file | lines* | role |
 |---|---|---|
 | `main.rs` | ~674 | grid renderer: load, urgency sort, scale cap, shapes, GIF+LZW, append, full render |
-| `checkin.sh` | ~86 | validate, lock/spool, append JSONL (seq, fsync), build-if-needed, append frames |
+| `checkin.sh` | ~150 | validate, lock/spool, append JSONL (seq, fsync), build-if-needed, append frames |
 | `update.sh` | ~12 | compaction |
 | `command.py` / `command.sh` | ~400 / 6 | cooperative command verbs: assign/ack/redirect/kill/poll/status |
 | `install.sh` | ~266 | one-command install: checks, flock shim, seed registry, smoke test |

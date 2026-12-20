@@ -1,0 +1,36 @@
+{"agent":"synthetic","lane":"license-decision","status":"needs_human","note":"synthetic example license decision needed","ts":1797523380}
+{"agent":"synthetic","lane":"sign-in","status":"needs_human","note":"synthetic example sign-in needed","ts":1797523320}
+{"agent":"synthetic","lane":"predict-greedy","status":"failed","note":"synthetic example greedy dead end","ts":1797523260}
+{"agent":"synthetic","lane":"fanout-paths","status":"blocked","note":"synthetic example paths truncated","ts":1797523200}
+{"agent":"synthetic","lane":"gpu-queue","status":"blocked","note":"synthetic example waiting on gpu","ts":1797523140}
+{"agent":"synthetic","lane":"curate","status":"working","note":"synthetic example in progress","ts":1797523440}
+{"agent":"synthetic","lane":"student","status":"working","note":"synthetic example in progress","ts":1797523410}
+{"agent":"synthetic","lane":"render","status":"working","note":"synthetic example in progress","ts":1797523380}
+{"agent":"synthetic","lane":"eval","status":"working","note":"synthetic example in progress","ts":1797523350}
+{"agent":"synthetic","lane":"enrich","status":"working","note":"synthetic example in progress","ts":1797523320}
+{"agent":"synthetic","lane":"panel","status":"working","note":"synthetic example in progress","ts":1797523290}
+{"agent":"synthetic","lane":"ingest","status":"done","note":"synthetic example evidence delivered","ts":1797523080}
+{"agent":"synthetic","lane":"index","status":"done","note":"synthetic example evidence delivered","ts":1797523090}
+{"agent":"synthetic","lane":"dedup","status":"done","note":"synthetic example evidence delivered","ts":1797523100}
+{"agent":"synthetic","lane":"sample","status":"done","note":"synthetic example evidence delivered","ts":1797523110}
+{"agent":"synthetic","lane":"labels-a","status":"done","note":"synthetic example evidence delivered","ts":1797523120}
+{"agent":"synthetic","lane":"labels-b","status":"done","note":"synthetic example evidence delivered","ts":1797523130}
+{"agent":"synthetic","lane":"audit","status":"done","note":"synthetic example evidence delivered","ts":1797523140}
+{"agent":"synthetic","lane":"spec","status":"done","note":"synthetic example evidence delivered","ts":1797523150}
+{"agent":"synthetic","lane":"schema","status":"done","note":"synthetic example evidence delivered","ts":1797523160}
+{"agent":"synthetic","lane":"codec","status":"done","note":"synthetic example evidence delivered","ts":1797523170}
+{"agent":"synthetic","lane":"wire","status":"done","note":"synthetic example evidence delivered","ts":1797523180}
+{"agent":"synthetic","lane":"grid","status":"done","note":"synthetic example evidence delivered","ts":1797523190}
+{"agent":"synthetic","lane":"board","status":"done","note":"synthetic example evidence delivered","ts":1797523200}
+{"agent":"synthetic","lane":"themes","status":"done","note":"synthetic example evidence delivered","ts":1797523210}
+{"agent":"synthetic","lane":"install","status":"done","note":"synthetic example evidence delivered","ts":1797523220}
+{"agent":"synthetic","lane":"adapters","status":"done","note":"synthetic example evidence delivered","ts":1797523230}
+{"agent":"synthetic","lane":"bench","status":"done","note":"synthetic example evidence delivered","ts":1797523240}
+{"agent":"synthetic","lane":"docs","status":"done","note":"synthetic example evidence delivered","ts":1797523250}
+{"agent":"synthetic","lane":"tests","status":"done","note":"synthetic example evidence delivered","ts":1797523260}
+{"agent":"synthetic","lane":"rust-core","status":"done","note":"synthetic example evidence delivered","ts":1797523270}
+{"agent":"synthetic","lane":"mobile","status":"done","note":"synthetic example evidence delivered","ts":1797523280}
+{"agent":"synthetic","lane":"alt-text","status":"done","note":"synthetic example evidence delivered","ts":1797523290}
+{"agent":"synthetic","lane":"scale","status":"done","note":"synthetic example evidence delivered","ts":1797523300}
+{"agent":"synthetic","lane":"quota","status":"done","note":"synthetic example evidence delivered","ts":1797523310}
+{"agent":"synthetic","lane":"append","status":"done","note":"synthetic example evidence delivered","ts":1797523320}

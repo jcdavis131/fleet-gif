@@ -1,9 +1,26 @@
 [package]
 name = "fleet-gif-core"
+# Crate version is independent of the fleet-gif product version (v0.3);
+# bump deliberately at publish time and regenerate Cargo.lock with it.
+# See packaging/CRATES-IO.md for the owner publish checklist.
 version = "0.1.0"
 edition = "2021"
+# Declared floor matches install.sh (rustc >= 1.70). Not yet CI-tested at
+# exactly 1.70; CI builds stable. Verify before advertising MSRV support.
+rust-version = "1.70"
 license = "Apache-2.0"
+# license-file alongside the SPDX `license` is intentional: LICENSE lives
+# at the repo root, outside this package, and this is how it lands in the
+# published tarball. Cargo warns "only one ... is necessary" during
+# `cargo package` verify; that warning is expected and harmless.
+license-file = "../LICENSE"
 description = "Zero-dependency Rust core for fleet-gif: model, GIF89a codec, triage, adaptive layout, renderer, opt-in stdin keyboard hook, JSONL ingest."
+repository = "https://github.com/jcdavis131/fleet-gif"
+homepage = "https://github.com/jcdavis131/fleet-gif"
+documentation = "https://docs.rs/fleet-gif-core"
+readme = "../README.md"
+keywords = ["agent", "fleet", "gif", "triage", "monitoring"]
+categories = ["command-line-utilities", "visualization", "multimedia::images"]
 
 # Zero dependencies by design. This section must stay empty; an acceptance
 # test (tests/acceptance.rs::zero_dependencies) fails if anything lands here.

@@ -1,0 +1,15 @@
+{
+ "colors": {
+  "done": "#33507e",
+  "pulse": "#3f9e5f",
+  "working": "#1e7a3c"
+ },
+ "layout": {
+  "grid_cell_h": 28,
+  "grid_cell_w": 48,
+  "grid_cols": 4,
+  "grid_gap": 2,
+  "grid_header_h": 14
+ },
+ "preset": "dark"
+}

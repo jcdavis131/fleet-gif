@@ -6,7 +6,7 @@
 //! [needs_human, failed, blocked, working, working, done], agents
 //! `agent{i%5}`, lanes `lane{i}`, notes `synthetic note {i}`, all
 //! stamped 60s before `now` — the same mix as tests/acceptance.rs
-//! `fleet_of`. The demo row is examples/checkins.jsonl verbatim
+//! `fleet_of`. The demo row is tests/fixtures/checkins.jsonl verbatim (copy of examples/checkins.jsonl)
 //! (!1 F1 B1 W3 D2). 10 animation phases throughout. GIF bytes are
 //! deterministic and profile-independent.
 
@@ -69,6 +69,6 @@ fn main() {
     for n in [1usize, 6, 12, 24, 64, 65, 128, 1000] {
         row(&format!("cycle mix n={}", n), &fleet_of(n));
     }
-    let demo = parse_jsonl(include_str!("../../examples/checkins.jsonl"));
-    row("examples/checkins.jsonl (!1 F1 B1 W3 D2)", &demo);
+    let demo = parse_jsonl(include_str!("../tests/fixtures/checkins.jsonl"));
+    row("fixtures/checkins.jsonl (!1 F1 B1 W3 D2)", &demo);
 }

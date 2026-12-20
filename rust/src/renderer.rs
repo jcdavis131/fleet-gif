@@ -139,6 +139,7 @@ pub fn display_lanes(fleet: &Fleet, now: i64, triage_only: bool) -> Display {
             // Oldest member: age/staleness of the summary is honest.
             ts: members.iter().map(|l| l.ts).min().unwrap_or(now),
             seq: u64::MAX - rank as u64,
+            ord: u64::MAX - rank as u64,
         });
     }
     Display {

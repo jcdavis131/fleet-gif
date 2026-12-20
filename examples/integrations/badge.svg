@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="159" height="20" role="img" aria-label="fleet triage ALERT: 1 needs-human, 1 failed, 1 blocked, 2 working, 2 done">
+<title>fleet triage ALERT: 1 needs-human, 1 failed, 1 blocked, 2 working, 2 done</title>
+<rect width="43" height="20" fill="#24292f"/>
+<rect x="43" width="116" height="20" fill="#d22323"/>
+<g font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">
+<text x="21" y="14" fill="#ffffff" textLength="33">fleet</text>
+<text x="101" y="14" fill="#ffffff" textLength="106">!1F1B1W2D2 ALERT</text>
+</g>
+</svg>

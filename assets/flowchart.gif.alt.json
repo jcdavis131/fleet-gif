@@ -1,0 +1,189 @@
+{
+ "title": "EXAMPLE PIPELINE architecture flowchart (synthetic)",
+ "health": "alert",
+ "stale": false,
+ "errors": 0,
+ "as_of": "2026-12-20T15:24:11Z",
+ "triage": [
+  {
+   "status": "needs_human",
+   "label": "!NEEDS",
+   "count": 1
+  },
+  {
+   "status": "failed",
+   "label": "FAILED",
+   "count": 1
+  },
+  {
+   "status": "blocked",
+   "label": "BLOCKED",
+   "count": 1
+  },
+  {
+   "status": "working",
+   "label": "WORKING",
+   "count": 5
+  },
+  {
+   "status": "done",
+   "label": "DONE",
+   "count": 5
+  }
+ ],
+ "counts": {
+  "needs_human": 1,
+  "failed": 1,
+  "blocked": 1,
+  "working": 5,
+  "done": 5
+ },
+ "attention": [
+  {
+   "stage": "PUBLISH",
+   "wire": "pub",
+   "component": "Repo readiness",
+   "status": "needs_human",
+   "metric": "staged",
+   "bar": "license decision"
+  },
+  {
+   "stage": "PUBLISH",
+   "wire": "prd",
+   "component": "Predict lane",
+   "status": "failed",
+   "metric": "greedy",
+   "bar": "dead end (example)"
+  },
+  {
+   "stage": "CURATE",
+   "wire": "fan",
+   "component": "Fanout",
+   "status": "blocked",
+   "metric": "5.4k pages",
+   "bar": "scaling 2.05x"
+  }
+ ],
+ "stages": [
+  {
+   "stage": "SOURCE",
+   "cells": [
+    {
+     "wire": "ing",
+     "component": "Ingest",
+     "status": "done",
+     "metric": "2100 labels",
+     "bar": "gate: dedup"
+    },
+    {
+     "wire": "idx",
+     "component": "Index sample",
+     "status": "done",
+     "metric": "80 units",
+     "bar": "stratified"
+    },
+    {
+     "wire": "exp",
+     "component": "Expert panel",
+     "status": "done",
+     "metric": "10/10 shape",
+     "bar": "0/10 scale as-is"
+    }
+   ]
+  },
+  {
+   "stage": "CURATE",
+   "cells": [
+    {
+     "wire": "oa",
+     "component": "Agreement audit",
+     "status": "done",
+     "metric": "87% vs 85",
+     "bar": "gate PASS (example)"
+    },
+    {
+     "wire": "cur",
+     "component": "Student cascade",
+     "status": "working",
+     "metric": "training",
+     "bar": "kill (85"
+    },
+    {
+     "wire": "fan",
+     "component": "Fanout",
+     "status": "blocked",
+     "metric": "5.4k pages",
+     "bar": "scaling 2.05x"
+    }
+   ]
+  },
+  {
+   "stage": "PUBLISH",
+   "cells": [
+    {
+     "wire": "pub",
+     "component": "Repo readiness",
+     "status": "needs_human",
+     "metric": "staged",
+     "bar": "license decision"
+    },
+    {
+     "wire": "pap",
+     "component": "Paper draft",
+     "status": "working",
+     "metric": "drafted",
+     "bar": "do not submit yet"
+    },
+    {
+     "wire": "prd",
+     "component": "Predict lane",
+     "status": "failed",
+     "metric": "greedy",
+     "bar": "dead end (example)"
+    }
+   ]
+  },
+  {
+   "stage": "SESSIONS",
+   "cells": [
+    {
+     "wire": "main",
+     "component": "Main chat",
+     "status": "working",
+     "metric": "always-on",
+     "bar": "chief"
+    },
+    {
+     "wire": "side",
+     "component": "Side chat",
+     "status": "working",
+     "metric": "semi-permanent",
+     "bar": "brainstorm"
+    },
+    {
+     "wire": "voice",
+     "component": "Voice call",
+     "status": "working",
+     "metric": "live",
+     "bar": "decisions"
+    },
+    {
+     "wire": "fleet",
+     "component": "Fleet lanes",
+     "status": "done",
+     "metric": "micro wire",
+     "bar": "done-)next"
+    }
+   ]
+  }
+ ],
+ "legend": {
+  "needs_human": "N",
+  "failed": "F",
+  "blocked": "B",
+  "working": "W",
+  "done": "D"
+ },
+ "reading_order": "triage header, then stages top to bottom, cells in order, sessions last",
+ "alt_text": "EXAMPLE PIPELINE architecture flowchart (synthetic)\nTriage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T15:24:11Z.\nNeeds attention first:\n- Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)\n- Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)\n- Fanout [fan] blocked: 5.4k pages; scaling 2.05x (stage CURATE)\nStages in reading order:\nSOURCE:\n- Ingest [ing] done: 2100 labels; gate: dedup\n- Index sample [idx] done: 80 units; stratified\n- Expert panel [exp] done: 10/10 shape; 0/10 scale as-is\nCURATE:\n- Agreement audit [oa] done: 87% vs 85; gate PASS (example)\n- Student cascade [cur] working: training; kill (85\n- Fanout [fan] blocked: 5.4k pages; scaling 2.05x\nPUBLISH:\n- Repo readiness [pub] needs_human: staged; license decision\n- Paper draft [pap] working: drafted; do not submit yet\n- Predict lane [prd] failed: greedy; dead end (example)\nSESSIONS:\n- Main chat [main] working: always-on; chief\n- Side chat [side] working: semi-permanent; brainstorm\n- Voice call [voice] working: live; decisions\n- Fleet lanes [fleet] done: micro wire; done-)next\nLegend: N=needs_human, F=failed, B=blocked, W=working, D=done. Status is also written in words on every cell; color is never the only signal.\n"
+}

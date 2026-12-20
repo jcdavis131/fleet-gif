@@ -9,7 +9,14 @@
 # FLEET_COMPACT_FRAMES budgets, triggers a compaction full render instead.
 # Append-only JSONL SSOT, monotonic seq under lock. Lock timeout/missing
 # flock: row spools to checkins.spool.jsonl (never dropped) exit=3; next
-# successful check-in drains spool first, seqs in spool order.
+# successful check-in drains spool first, seqs in spool order. Spool
+# Poison spool rows drain as visible error/spool failed rows (Rust
+# ingest parity), never wedging the drain behind them; empty
+# agent/lane are rejected up front. Spool
+# append and spool drain are mutually exclusive under a dedicated
+# checkins.spool.lock flock (held only for append / rename-aside, never
+# while waiting on the main lock, so no lock-ordering cycle): a bare
+# rename-drain loses rows opened before the rename (docs/STRESS.md D1).
 set -e; cd "$(dirname "$0")"
 if [ "$1" = "--micro" ]; then
   _tmp=$(mktemp -p .); trap 'rm -f "$_tmp"' EXIT
@@ -31,18 +38,37 @@ case "$3" in
   working|done|blocked|needs_human|failed) ;;
   *) echo "bad status: $3" >&2; exit 2 ;;
 esac
+# Each name individually: an empty agent with a non-empty lane (or
+# vice versa) must not slip through a concatenated check.
+[ -n "$1" ] && [ -n "$2" ] || { echo "agent/lane: must not be empty" >&2; exit 2; }
 case "$1$2" in
-  *[!A-Za-z0-9._/-]*|"") echo "agent/lane: [A-Za-z0-9._/-] only" >&2; exit 2 ;;
+  *[!A-Za-z0-9._/-]*) echo "agent/lane: [A-Za-z0-9._/-] only" >&2; exit 2 ;;
 esac
 [ ${#1} -le 64 ] && [ ${#2} -le 64 ] && [ ${#4} -le 1024 ] || { echo "field too long" >&2; exit 2; }
 case "$1$2" in *..*) echo "agent/lane: no .." >&2; exit 2 ;; esac
 spool() {
   python3 - "$1" "$2" "$3" "$4" <<'PY'
 import json, os, sys, time
+try:
+    import fcntl
+except ImportError:  # no flock(2) (Windows): append anyway, never drop
+    fcntl = None
 row = {"agent": sys.argv[1], "lane": sys.argv[2], "status": sys.argv[3],
        "note": sys.argv[4], "ts": int(time.time()), "spooled": True}
-fd = os.open("checkins.spool.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-os.write(fd, (json.dumps(row) + "\n").encode()); os.fsync(fd); os.close(fd)
+# Spool lock serializes this append against a drainer's rename-aside;
+# without it a row can land in the renamed/removed inode and vanish.
+lfd = os.open("checkins.spool.lock", os.O_RDWR | os.O_CREAT, 0o644)
+try:
+    if fcntl is not None:
+        try: fcntl.flock(lfd, fcntl.LOCK_EX)
+        except OSError: pass  # lock unavailable: append anyway, never drop
+    fd = os.open("checkins.spool.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, (json.dumps(row) + "\n").encode()); os.fsync(fd)
+    finally:
+        os.close(fd)
+finally:
+    os.close(lfd)  # closing releases the spool flock
 PY
   echo "spooled (lock unavailable): $3 $2 -> checkins.spool.jsonl; not dropped" >&2
   exit 3
@@ -51,28 +77,105 @@ command -v flock >/dev/null 2>&1 || spool "$1" "$2" "$3" "$4"
 exec 9>.fleet-gif.lock
 flock -w "${FLEET_LOCK_TIMEOUT:-10}" 9 || spool "$1" "$2" "$3" "$4"
 python3 - "$1" "$2" "$3" "$4" <<'PY'
-import json, os, sys, time
-rows = []
-if os.path.exists("checkins.spool.jsonl"):
-    for line in open("checkins.spool.jsonl", errors="replace"):
-        if line.strip():
-            try: rows.append(json.loads(line))
-            except Exception: rows.append({"agent": "error", "lane": "spool",
-                "status": "failed", "note": "corrupt spool row", "ts": int(time.time())})
-rows.append({"agent": sys.argv[1], "lane": sys.argv[2], "status": sys.argv[3],
-             "note": sys.argv[4], "ts": int(time.time())})
-seq = 0
-if os.path.exists("checkins.jsonl"):
-    for line in open("checkins.jsonl", errors="replace"):
-        try: seq = max(seq, int(json.loads(line).get("seq", 0)))
-        except Exception: pass
-with open("checkins.jsonl", "a") as fh:
-    for r in rows:
-        seq += 1; r.pop("spooled", None); r["seq"] = seq
-        fh.write(json.dumps(r) + "\n")
-    fh.flush(); os.fsync(fh.fileno())
-if os.path.exists("checkins.spool.jsonl"):
-    os.remove("checkins.spool.jsonl")
+import glob, json, os, sys, time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+def spool_lock():
+    fd = os.open("checkins.spool.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    if fcntl is not None:
+        try: fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError: pass
+    return fd
+
+# We hold the main flock, so any pre-existing draining file is an
+# orphan from a crashed drainer (no live drainer can exist): drain
+# those first, then rename the live spool aside under the spool lock
+# so concurrent spool appends land in a fresh file, never in the
+# inode being read/removed (docs/STRESS.md D1).
+asides = sorted(glob.glob("checkins.spool.draining.*"),
+                key=lambda p: (os.path.getmtime(p), p))
+lfd = spool_lock()
+try:
+    if os.path.exists("checkins.spool.jsonl"):
+        aside = "checkins.spool.draining.%d.%d" % (os.getpid(), time.time_ns())
+        os.rename("checkins.spool.jsonl", aside)
+        asides.append(aside)
+finally:
+    os.close(lfd)
+try:
+    # Validate spool rows exactly like the Rust core's ingest
+    # (parse_line): a poison row (bare `123`, empty agent, dup keys,
+    # bool/float ts, ...) becomes a visible error/spool failed row
+    # and draining continues. It must never wedge the drain and
+    # drop the live check-in behind it (the escalation included).
+    def _no_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj: raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
+    def _spool_row(line):
+        if len(line.encode("utf-8", "replace")) > 65536:
+            raise ValueError("line too long")
+        r = json.loads(line, object_pairs_hook=_no_dupes,
+                       parse_constant=lambda c: (_ for _ in ()).throw(
+                           ValueError("bad constant " + c)))
+        if not isinstance(r, dict): raise ValueError("not an object")
+        for f in ("agent", "lane", "status"):
+            if not isinstance(r.get(f), str) or not r[f].strip():
+                raise ValueError("bad " + f)
+        if not isinstance(r.get("note", ""), str):
+            raise ValueError("bad note")
+        ts, seq = r.get("ts"), r.get("seq", 0)
+        if type(ts) is not int or not 1 <= ts <= 4102444800:
+            raise ValueError("bad ts")
+        if type(seq) is not int or not 0 <= seq <= 2**53 - 1:
+            raise ValueError("bad seq")
+        status = r["status"] if r["status"] in (
+            "working", "done", "blocked", "needs_human", "failed") \
+            else "unknown"
+        return {"agent": r["agent"], "lane": r["lane"], "status": status,
+                "note": r.get("note", ""), "ts": ts}
+    rows = []
+    for aside in asides:
+        for line in open(aside, errors="replace"):
+            if line.strip():
+                try: rows.append(_spool_row(line))
+                except Exception: rows.append({"agent": "error", "lane": "spool",
+                    "status": "failed", "note": "corrupt spool row",
+                    "ts": int(time.time())})
+    rows.append({"agent": sys.argv[1], "lane": sys.argv[2], "status": sys.argv[3],
+                 "note": sys.argv[4], "ts": int(time.time())})
+    seq = 0
+    if os.path.exists("checkins.jsonl"):
+        for line in open("checkins.jsonl", errors="replace"):
+            try: seq = max(seq, int(json.loads(line).get("seq", 0)))
+            except Exception: pass
+    with open("checkins.jsonl", "a") as fh:
+        for r in rows:
+            seq += 1; r.pop("spooled", None); r["seq"] = seq
+            fh.write(json.dumps(r) + "\n")
+        fh.flush(); os.fsync(fh.fileno())
+except BaseException:
+    # Append failed: put drained rows back under the spool lock
+    # (appended after any newer spool rows) -- never silently drop.
+    lfd = spool_lock()
+    try:
+        with open("checkins.spool.jsonl", "ab") as out:
+            for aside in asides:
+                if os.path.exists(aside):
+                    out.write(open(aside, "rb").read())
+            out.flush(); os.fsync(out.fileno())
+        for aside in asides:
+            if os.path.exists(aside): os.remove(aside)
+    finally:
+        os.close(lfd)
+    raise
+for aside in asides:
+    if os.path.exists(aside): os.remove(aside)
 PY
 RUSTC=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")
 [ -x ./fleet-gif ] && [ ./fleet-gif -nt main.rs ] || "$RUSTC" -O -o fleet-gif main.rs
