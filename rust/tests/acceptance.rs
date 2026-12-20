@@ -1096,7 +1096,13 @@ fn cli_render_checkin_watch_once() {
     let dir = temp_work("cli");
     let file = dir.join("checkins.jsonl");
     let file_s = file.to_string_lossy().into_owned();
-    // checkin creates the file, assigns seq, renders sibling GIF.
+    // POSIX: checkin creates the file, assigns seq, renders sibling GIF.
+    // Native Windows has no flock program, so checkin spools (exit 3,
+    // row saved, never appended) -- docs/INSTALL.md Windows section.
+    // Seed the same two rows directly there so render/watch coverage
+    // below still runs on Windows.
+    #[cfg(unix)]
+    {
     let (ok, _, stdout, stderr) = run_bin(&[
         "checkin",
         "demo",
@@ -1124,6 +1130,23 @@ fn cli_render_checkin_watch_once() {
         "1797523480",
     ]);
     assert!(ok && stdout.contains("seq=2"), "stdout: {}", stdout);
+    }
+    #[cfg(not(unix))]
+    {
+        let (ok, code, _, stderr) = run_bin(&[
+            "checkin", "demo", "publish", "needs_human", "license decision",
+            "--file", &file_s, "--now", "1797523420",
+        ]);
+        assert!(!ok && code == 3, "windows checkin spools: code {}", code);
+        assert!(stderr.contains("spooled"), "stderr: {}", stderr);
+        assert!(checkin::spool_path(&file).exists(), "spooled row saved");
+        std::fs::write(
+            &file,
+            "{\"agent\":\"demo\",\"lane\":\"publish\",\"status\":\"needs_human\",\"note\":\"license decision\",\"ts\":1797523420,\"seq\":1}\n\
+             {\"agent\":\"demo\",\"lane\":\"curate\",\"status\":\"working\",\"note\":\"training\",\"ts\":1797523480,\"seq\":2}\n",
+        )
+        .unwrap();
+    }
     // Invalid status: exit 2, nothing appended.
     let before = std::fs::read_to_string(&file).unwrap();
     let (ok, code, _, stderr) =
@@ -1165,6 +1188,9 @@ fn cli_render_checkin_watch_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Concurrent seq assignment is a flock guarantee; native Windows
+// check-ins spool instead (see cli_render_checkin_watch_once).
+#[cfg(unix)]
 #[test]
 fn cli_checkin_concurrent_seq_unique() {
     let dir = temp_work("conc");
