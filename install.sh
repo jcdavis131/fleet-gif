@@ -209,6 +209,13 @@ if [ "$DRY" = 1 ]; then
   plan "rebuild $PREFIX/fleet-gif from main.rs with $RUSTC -O, strip if available, sha256-compare with any existing binary (pre-seeded binary is never executed)"
 else
   mkdir -p "$PREFIX"
+  _srchash=$(sha256_of "$SRC/main.rs")
+  _stamp="$PREFIX/.fleet-gif.buildinfo"; refuse_symlink "$_stamp"
+  if [ "$FORCE" = 0 ] && [ -f "$PREFIX/fleet-gif" ] && [ -f "$_stamp" ] \
+     && [ "$(sed -n 1p "$_stamp")" = "$_srchash" ] \
+     && [ "$(sed -n 2p "$_stamp")" = "$(sha256_of "$PREFIX/fleet-gif")" ]; then
+    say "unchanged: $PREFIX/fleet-gif (source+binary sha256 match recorded build; Mach-O builds are not byte-reproducible)"
+  else
   _btmp=$(mktemp "$PREFIX/.fleet-gif.tmp.XXXXXX")
   trap 'rm -f "$_btmp"' EXIT
   say "building: $RUSTC -O -o <tmp> main.rs (zero crates; identity rebuild)"
@@ -230,7 +237,9 @@ else
     mv "$_btmp" "$PREFIX/fleet-gif"
     say "built: $PREFIX/fleet-gif ($(wc -c < "$PREFIX/fleet-gif" | tr -d ' ') bytes, sha256 $_bhash)"
   fi
+  printf '%s\n%s\n' "$_srchash" "$(sha256_of "$PREFIX/fleet-gif")" > "$_stamp"
   trap - EXIT
+  fi
 fi
 
 # --- flock shim + check-in wrapper -----------------------------------
