@@ -8,12 +8,38 @@ digest (silent when none), safe allowlisted auto-unblock (dry-run default,
 itself, never runs a shell, never sends/spends), done->next auto-assign,
 approve/reject/redirect, labelled what-if estimates, hash-chain audit.
 
-Back-compat: every field beyond the v1 check-in / decision schemas is
-optional. Old rows without rank/cost/budget/depends_on/hash still work;
-unknown fields are ignored, unknown class/event fail toward the human
-(gate). Silence is never consent: expired proposals leave the queue and
-are never auto-approved. Estimates are labelled estimates, never dressed
-as measurements; absent budget/cost data reports unknown, not zero.
+Integrity model (panel HOLD fix): the first proposal for an id wins --
+a duplicate proposal can neither resurrect a terminal decision nor
+re-scope a pending one. Terminal events are absorbing and idempotent:
+repeating the same act returns the recorded row and appends nothing;
+a different act on a terminal id is refused. Every non-proposal event
+must be hash-bound to the exact proposal it claims to settle
+(proposal_hash + scope_hash + question_hash); unbound or mismatched
+rows are ignored as forged-looking and the decision stays in the human
+queue. Auto-unblock receipts are minted only by the allowlist executor
+path (auto_unblock --apply) after structured action validation, and
+state derivation re-validates every receipt against its proposal.
+Audit verifies the hash chain against an anchored head kept in a
+separate anchor file (path + ".anchor.json", updated under the append
+lock), so truncation or a whole-chain rewrite fails audit; the head
+can also be printed as an external anchor to copy off-host.
+
+Honest trusted-host limit: hashes are tamper evidence, not identity.
+A lane with raw write access to the log AND the anchor file (or able
+to run act / auto-unblock --apply, or import this module's privates)
+can forge rows this code cannot distinguish from real ones. The
+defence is separation: lanes get proposal-append only, the executor
+and anchor live under a different user/permissions, and the external
+anchor is copied somewhere the fleet cannot rewrite.
+
+Back-compat: optional ranking/budget fields may be absent and unknown
+fields are ignored; unknown class/event fail toward the human (gate).
+Legacy terminal rows without hash binding are NOT honoured (they are
+indistinguishable from forgeries): the decision resurfaces for a human
+to re-act through act, which binds it. Silence is never consent:
+expired proposals leave the queue and are never auto-approved.
+Estimates are labelled estimates, never dressed as measurements;
+absent budget/cost data reports unknown, not zero.
 """
 import argparse, hashlib, json, math, os, re, sys, time
 try:
@@ -49,6 +75,13 @@ GENESIS = "0" * 64
 PENDING_EVENTS = ("proposed",)
 TERMINAL_EVENTS = ("decided", "executed", "verified", "expired",
                    "rejected", "superseded", "auto_unblocked")
+KNOWN_EVENTS = PENDING_EVENTS + TERMINAL_EVENTS
+# Events only the validated paths in this module may mint (act,
+# auto_unblock --apply, undo). Public append_row refuses them, so a lane
+# holding the proposal-append API cannot mint its own receipt/decision.
+PRIVILEGED_EVENTS = TERMINAL_EVENTS
+EXECUTOR_VIA = "decision.py auto-unblock --apply"
+_EXECUTOR = object()  # in-process sentinel; see trusted-host limit above
 # Safe auto-unblock allowlist (DECISIONS.md): name -> undo instruction.
 # Exact-match only; a novel variant is a new human decision.
 AUTO_ALLOWLIST = {
@@ -59,10 +92,19 @@ AUTO_ALLOWLIST = {
     "restart-own-worker": "stop the restarted worker; prior state in log",
 }
 # Never allowlisted, whatever the score (DECISIONS.md gate list).
+# Word-boundary stems scanned over question/scope/options/evidence/
+# action_params values. Negated mentions ("no sends") still refuse:
+# fail toward the human, phrase auto scopes without gate words.
 GATE_WORDS = ("merge", "deploy", "release", "publish", "send", "share",
               "payment", "spend", "credential", "password", "licence",
-              "license", "prod", "delete user", "export")
+              "license", "prod", "production", "export", "push",
+              "upload", "email", "message", "buy", "purchase", "charge",
+              "grant", "secret", "token", "delete user")
+_GATE_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(w) for w in GATE_WORDS) +
+    r")(?:s|es|ed|ing)?\b")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class DecisionError(Exception):
@@ -85,10 +127,12 @@ def _loads_strict(line):
 
 def read_rows(path):
     """JSONL rows; missing file -> []. Malformed/non-object -> fail loud."""
-    if path is None or not os.path.exists(path):
+    if path is None:
         return []
     if os.path.islink(path):
         raise DecisionError(f"refusing symlink: {path}", 4)
+    if not os.path.exists(path):
+        return []
     rows = []
     with open(path, encoding="utf-8", errors="strict") as fh:
         for n, line in enumerate(fh, 1):
@@ -120,6 +164,33 @@ def scope_hash(scope):
     return hashlib.sha256(str(scope).encode("utf-8")).hexdigest()
 
 
+def question_hash(question):
+    return hashlib.sha256(str(question).encode("utf-8")).hexdigest()
+
+
+def proposal_hash(p):
+    """Content hash of the exact proposal row (options/scope/question/
+    class/action_params all included). Terminal rows must carry it."""
+    return row_hash(p)
+
+
+def _binding(p):
+    return {"proposal_hash": proposal_hash(p),
+            "scope_hash": scope_hash(p.get("scope", "")),
+            "question_hash": question_hash(p.get("question", ""))}
+
+
+def _binding_reason(p, row):
+    """None iff row is hash-bound to proposal p exactly."""
+    want = _binding(p)
+    for k, v in want.items():
+        if row.get(k) != v:
+            return (f"unbound {row.get('event')}: {k} "
+                    f"{'missing' if k not in row else 'mismatch'} "
+                    f"(not the proposal/scope/question on record)")
+    return None
+
+
 def _fsync_dir(path):
     try:
         dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
@@ -133,43 +204,192 @@ def _fsync_dir(path):
         os.close(dfd)
 
 
-def append_row(path, row):
-    """Append one hash-chained row under lock; returns the stored row.
+# ---------------------------------------------------------------- anchor
+def anchor_path(path):
+    return path + ".anchor.json"
 
-    prev_hash anchors to the previous row's hash, or to the canonical
-    hash of a legacy unhashed previous row, or GENESIS for an empty log.
-    """
-    lock_path = path + ".lock"
-    with open(lock_path, "a+") as lock:
+
+def _head(rows):
+    if not rows:
+        return GENESIS
+    return rows[-1].get("hash") or row_hash(rows[-1])
+
+
+def external_anchor(rows):
+    """One line to copy off-host; audit --expect-head/--expect-rows
+    verifies against it even if log and anchor file are both rewritten."""
+    return f"fleet-gif-anchor v1 rows={len(rows)} head={_head(rows)}"
+
+
+def read_anchor(path, explicit=None):
+    """Anchor dict {v, rows, head} or None if no anchor file exists.
+    A corrupt anchor fails loud -- never silently treated as absent."""
+    ap = explicit or anchor_path(path)
+    if not os.path.exists(ap):
+        if explicit:
+            raise DecisionError(f"anchor file not found: {ap}", 4)
+        return None
+    if os.path.islink(ap):
+        raise DecisionError(f"refusing symlink anchor: {ap}", 4)
+    try:
+        with open(ap, encoding="utf-8") as fh:
+            a = _loads_strict(fh.read())
+    except Exception as e:
+        raise DecisionError(f"corrupt anchor {ap}: {e}", 4)
+    if not isinstance(a, dict) or a.get("v") != 1 \
+            or not isinstance(a.get("rows"), int) \
+            or isinstance(a.get("rows"), bool) or a["rows"] < 0 \
+            or not isinstance(a.get("head"), str) \
+            or not _HEX64.match(a["head"]):
+        raise DecisionError(f"corrupt anchor {ap}: bad shape", 4)
+    return a
+
+
+def _write_anchor(path, rows):
+    """Atomically replace the anchor file. Caller holds the log lock."""
+    ap = anchor_path(path)
+    if os.path.islink(ap):
+        raise DecisionError(f"refusing symlink anchor: {ap}", 4)
+    tmp = f"{ap}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(canonical({"v": 1, "rows": len(rows),
+                            "head": _head(rows)}) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, ap)
+    _fsync_dir(ap)
+
+
+def write_anchor(path):
+    """Operator re-anchor after reviewing the log (adoption of a legacy
+    log, or a crash-interrupted append). Refuses a broken chain.
+    WARNING: anchoring a rewritten log legitimises the rewrite --
+    compare external_anchor() against an off-host copy first."""
+    with open(path + ".lock", "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             rows = read_rows(path)
-            prev = GENESIS
-            if rows:
-                prev = rows[-1].get("hash") or row_hash(rows[-1])
-            stored = dict(row)
-            stored["prev_hash"] = prev
-            stored["hash"] = row_hash(stored)
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(canonical(stored) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            _fsync_dir(path)
-            return stored
+            v = verify_chain(rows)
+            if not v["ok"]:
+                raise DecisionError(
+                    f"refusing to anchor broken chain: {v['reason']}", 4)
+            _write_anchor(path, rows)
+            return {"v": 1, "rows": len(rows), "head": _head(rows),
+                    "external_anchor": external_anchor(rows)}
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def verify_chain(rows):
-    """Hash-chain audit. Legacy unhashed prefix = unverified (back-compat);
-    once hashing starts, a gap/tamper/reorder fails at the first bad line.
-    Tamper evidence only -- a JSONL file cannot prove who acted."""
+def _transact(path, builder, privileged=False):
+    """Append transaction under the log lock.
+
+    builder(fresh_rows) -> (rows_to_append, result); result may be a
+    callable taking the stored rows. State is re-read and re-validated
+    inside the lock, so act/auto-unblock cannot race a resurrect or a
+    second terminal act between check and append. prev_hash anchors to
+    the previous row's hash (or canonical hash of a legacy unhashed
+    row, or GENESIS). The anchor file is updated in the same lock.
+    """
+    with open(path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            rows = read_rows(path)
+            to_append, result = builder(rows)
+            proposed_ids = {r.get("id") for r in rows
+                            if r.get("event") == "proposed"}
+            stored = []
+            prev = _head(rows)
+            for row in to_append:
+                if not isinstance(row, dict):
+                    raise DecisionError("row is not an object", 2)
+                if "hash" in row or "prev_hash" in row:
+                    raise DecisionError(
+                        "caller-supplied hash/prev_hash refused: "
+                        "chain fields are minted by append only", 4)
+                ev = row.get("event")
+                if ev is not None and ev not in KNOWN_EVENTS:
+                    raise DecisionError(f"unknown event {ev!r} refused", 2)
+                if ev in PRIVILEGED_EVENTS and not privileged:
+                    raise DecisionError(
+                        f"{ev} may only be minted by the validated "
+                        f"act/auto-unblock/undo paths, not append_row", 4)
+                if ev == "proposed":
+                    if row.get("id") in proposed_ids:
+                        raise DecisionError(
+                            f"duplicate proposal for {row.get('id')!r} "
+                            f"refused: first proposal wins, terminal "
+                            f"decisions cannot be resurrected/re-scoped", 4)
+                    proposed_ids.add(row.get("id"))
+                srow = dict(row)
+                srow["prev_hash"] = prev
+                srow["hash"] = row_hash(srow)
+                prev = srow["hash"]
+                stored.append(srow)
+            if stored:
+                # Fail closed on a corrupt/mismatched anchor: appending
+                # would re-anchor over a possibly rewritten log and
+                # hide it. Operator reviews, then audit --write-anchor.
+                if os.path.islink(anchor_path(path)):
+                    raise DecisionError(
+                        f"refusing symlink anchor: {anchor_path(path)}", 4)
+                anchor = read_anchor(path)
+                if anchor is not None:
+                    v = verify_chain(rows, anchor=anchor)
+                    if not v["ok"]:
+                        raise DecisionError(
+                            f"refusing to append: {v['reason']}; review "
+                            f"the log, then audit --write-anchor", 4)
+                with open(path, "a", encoding="utf-8") as fh:
+                    for srow in stored:
+                        fh.write(canonical(srow) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _fsync_dir(path)
+                try:
+                    _write_anchor(path, rows + stored)
+                except OSError as e:
+                    raise DecisionError(
+                        f"rows appended but anchor update failed ({e}); "
+                        f"audit will flag the unanchored extension -- "
+                        f"review, then audit --write-anchor", 4)
+            return result(stored) if callable(result) else result
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def append_row(path, row, _executor=None):
+    """Append one hash-chained row under lock; returns the stored row.
+
+    Public path is for proposals and check-ins only: privileged
+    (terminal/receipt) events, caller-supplied chain fields, and
+    duplicate proposals for an existing id are refused. The validated
+    act/auto-unblock/undo paths pass the module sentinel.
+    """
+    privileged = _executor is _EXECUTOR
+    return _transact(path, lambda rows: ([row], lambda st: st[0]),
+                     privileged=privileged)
+
+
+def verify_chain(rows, anchor=None, expected_head=None, expected_rows=None):
+    """Hash-chain + anchored-head audit.
+
+    Legacy unhashed prefix = unverified (back-compat); once hashing
+    starts, a gap/tamper/reorder fails at the first bad line. With an
+    anchor (dict from read_anchor, or expected_head/expected_rows from
+    an external anchor), truncation, whole-chain rewrite, and
+    unanchored extension all fail: row count and head must match
+    exactly. Without an anchor the chain alone cannot detect those --
+    anchored=False and the reason says so. Tamper evidence only -- a
+    JSONL file cannot prove who acted (trusted-host limit)."""
     unverified, checked, started = 0, 0, False
+    base = {"rows": len(rows), "head": _head(rows),
+            "external_anchor": external_anchor(rows)}
     for i, r in enumerate(rows):
         if "hash" not in r and "prev_hash" not in r:
             if started:
-                return {"ok": False, "checked": checked,
+                return {**base, "ok": False, "checked": checked,
                         "unverified_legacy": unverified, "bad_line": i + 1,
+                        "anchored": False, "anchor_status": "unchecked",
                         "reason": "unhashed row after hash chain started"}
             unverified += 1
             continue
@@ -177,17 +397,73 @@ def verify_chain(rows):
         prev = GENESIS if i == 0 else (rows[i - 1].get("hash")
                                        or row_hash(rows[i - 1]))
         if r.get("prev_hash") != prev:
-            return {"ok": False, "checked": checked,
+            return {**base, "ok": False, "checked": checked,
                     "unverified_legacy": unverified, "bad_line": i + 1,
+                    "anchored": False, "anchor_status": "unchecked",
                     "reason": "prev_hash mismatch (tamper/reorder/gap)"}
         if r.get("hash") != row_hash(r):
-            return {"ok": False, "checked": checked,
+            return {**base, "ok": False, "checked": checked,
                     "unverified_legacy": unverified, "bad_line": i + 1,
+                    "anchored": False, "anchor_status": "unchecked",
                     "reason": "hash mismatch (row edited after append)"}
         checked += 1
-    return {"ok": True, "checked": checked, "unverified_legacy": unverified,
-            "bad_line": None,
-            "reason": "chain intact" if checked else "no hashed rows yet"}
+    exp_rows = expected_rows
+    exp_head = expected_head
+    if anchor is not None:
+        if exp_rows is not None and exp_rows != anchor["rows"] or \
+                exp_head is not None and exp_head != anchor["head"]:
+            return {**base, "ok": False, "checked": checked,
+                    "unverified_legacy": unverified, "bad_line": None,
+                    "anchored": True, "anchor_status": "conflict",
+                    "reason": "anchor file and external anchor disagree"}
+        exp_rows, exp_head = anchor["rows"], anchor["head"]
+    if exp_rows is None and exp_head is None:
+        return {**base, "ok": True, "checked": checked,
+                "unverified_legacy": unverified, "bad_line": None,
+                "anchored": False, "anchor_status": "missing",
+                "reason": ("chain intact but UNANCHORED: truncation or "
+                           "whole-chain rewrite is undetectable without "
+                           "an anchor" if checked else
+                           "no hashed rows yet and UNANCHORED")}
+    if exp_rows is not None and len(rows) != exp_rows:
+        return {**base, "ok": False, "checked": checked,
+                "unverified_legacy": unverified, "bad_line": None,
+                "anchored": True, "anchor_status": "mismatch",
+                "reason": (f"anchored head mismatch: log has {len(rows)} "
+                           f"rows, anchor has {exp_rows} "
+                           f"({'truncation' if len(rows) < exp_rows else 'unanchored extension'})")}
+    if exp_head is not None and base["head"] != exp_head:
+        return {**base, "ok": False, "checked": checked,
+                "unverified_legacy": unverified, "bad_line": None,
+                "anchored": True, "anchor_status": "mismatch",
+                "reason": "anchored head mismatch: head hash differs "
+                          "(log rewritten or truncated)"}
+    return {**base, "ok": True, "checked": checked,
+            "unverified_legacy": unverified, "bad_line": None,
+            "anchored": True, "anchor_status": "matched",
+            "reason": "chain intact, anchored head matched"}
+
+
+def audit_log(path, anchor_file=None, expected_head=None,
+              expected_rows=None, allow_unanchored=False):
+    """Audit a log file against its separate anchor file (or an
+    external anchor). Unanchored fails unless allow_unanchored --
+    ok=True must never again mean 'rewrite undetectable'. Semantic
+    invalid/forged-looking events are reported, not hidden."""
+    rows = read_rows(path)
+    anchor = read_anchor(path, explicit=anchor_file)
+    v = verify_chain(rows, anchor=anchor, expected_head=expected_head,
+                     expected_rows=expected_rows)
+    invalid = [{"id": did, "event": iv["event"], "reason": iv["reason"]}
+               for did, st in decision_state(rows).items()
+               for iv in st["invalid"]]
+    v["invalid_events"] = invalid
+    if not v["anchored"] and v["ok"] and not allow_unanchored:
+        v = {**v, "ok": False,
+             "reason": v["reason"] + "; audit fails closed -- run "
+                       "audit --write-anchor after review, or pass "
+                       "--allow-unanchored / an external anchor"}
+    return v
 
 
 # ---------------------------------------------------------------- helpers
@@ -227,19 +503,42 @@ def latest_lanes(checkins):
 
 
 def decision_state(events):
-    """id -> {proposal, latest, events} in first-seen order."""
+    """id -> {proposal, latest, events, valid, invalid, phase} in
+    first-seen order, through the absorbing state machine.
+
+    First proposal wins: duplicate proposals (resurrect/re-scope
+    attempts) are invalid and ignored. Terminal phases absorb: later
+    events for the id are invalid except executed/verified after
+    decided/auto_unblocked and the undo supersede after
+    auto_unblocked. Every non-proposal event must be hash-bound to
+    the proposal and pass its transition validation
+    (_event_invalid_reason, below); invalid rows never change state,
+    so a forged receipt/decision leaves the gate in the human queue.
+    `latest` is the latest VALID event."""
     state = {}
     for r in events:
         did = r.get("id")
         if not isinstance(did, str) or not did:
             continue
         st = state.setdefault(did, {"proposal": None, "latest": None,
-                                    "events": []})
+                                    "events": [], "valid": [],
+                                    "invalid": [], "phase": None})
         st["events"].append(r)
-        st["latest"] = r
+        reason = _event_invalid_reason(st, r)
+        if reason:
+            st["invalid"].append({"event": r.get("event"),
+                                  "reason": reason, "row": r})
+            continue
         if r.get("event") == "proposed":
             st["proposal"] = r
+        st["valid"].append(r)
+        st["latest"] = r
+        st["phase"] = r.get("event")
     return state
+
+
+def _valid_event(st, event):
+    return next((r for r in st["valid"] if r.get("event") == event), None)
 
 
 def _deps(row, lanes):
@@ -321,11 +620,15 @@ def _rank_inputs(p, now, lanes, down):
 def queue(events, checkins=(), now=None, limit=None):
     """Ranked pending human decisions with cost-of-delay explain.
 
-    Hard filters first: decided/terminal, expired (silence != consent),
-    class=auto (never enters the human queue). Unknown class/event fail
-    toward the human. needs_human lanes with no proposal are surfaced as
-    gate items so nothing waits invisibly (back-compat migration path).
-    Score = DECISIONS.md rank score + capped cost-of-delay bonus.
+    Hard filters first: validly decided/terminal, expired (silence !=
+    consent), class=auto that passes allowlist validation (a refused
+    auto -- e.g. a gate disguised as auto -- surfaces as a gate, never
+    hides). Unknown class/event and invalid/forged-looking terminal
+    rows fail toward the human. needs_human lanes with no proposal are
+    surfaced as gate items so nothing waits invisibly (back-compat
+    migration path). Score = DECISIONS.md rank score + capped
+    cost-of-delay bonus. Items carry proposal/scope/question hashes so
+    the human surface can pass them back to act as expected hashes.
     """
     now = int(time.time()) if now is None else int(now)
     lanes = latest_lanes(checkins)
@@ -333,23 +636,36 @@ def queue(events, checkins=(), now=None, limit=None):
     state = decision_state(events)
     items, covered = [], set()
     for did, st in state.items():
-        p, latest = st["proposal"], st["latest"]
+        p = st["proposal"]
         if p is None:
             continue
         if p.get("agent") and p.get("lane"):
             covered.add(f"{p['agent']}/{p['lane']}")
-        ev = latest.get("event")
-        if ev in TERMINAL_EVENTS:
-            continue
+        if st["phase"] != "proposed":
+            continue  # validly terminal; invalid rows never settle it
         cls = p.get("class") if p.get("class") in ("gate", "choice", "auto") \
             else "gate"  # unknown class -> gate
-        if cls == "auto":
-            continue
         expires = _num(p, "expires_ts")
         if expires is not None and now >= expires:
             continue  # expired: re-propose, never decide stale
-        items.append(_queue_item(did, p, cls, now, lanes, down,
-                                 unknown_event=ev not in PENDING_EVENTS))
+        note = ""
+        if cls == "auto":
+            ok, reasons = auto_unblock_check(p, now)
+            if ok and not st["invalid"]:
+                continue  # valid auto: executor lane, not human queue
+            if ok:
+                cls = "gate"  # forged-looking rows surface, never silent
+                note = "; AUTO WITH INVALID EVENTS, surfaced as gate"
+            elif not ok:
+                cls = "gate"  # refused auto surfaces; never hides a gate
+                note = ("; AUTO REFUSED, surfaced as gate: "
+                        + "; ".join(reasons))
+        if st["invalid"]:
+            note += (f"; {len(st['invalid'])} invalid/forged-looking "
+                     f"event(s) ignored: "
+                     + "; ".join(iv["reason"] for iv in st["invalid"][:3]))
+        items.append(_queue_item(did, p, cls, now, lanes, down, note=note,
+                                 invalid=st["invalid"]))
     for k, r in lanes.items():
         if r.get("status") == "needs_human" and k not in covered:
             p = {"question": r.get("note") or f"{k} needs a human",
@@ -375,7 +691,7 @@ def queue(events, checkins=(), now=None, limit=None):
 
 
 def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
-                unknown_event=False):
+                note="", invalid=()):
     inputs = _rank_inputs(p, now, lanes, down)
     base = 100 * (0.35 * inputs["blast"] + 0.25 * inputs["urgency"]
                   + 0.20 * inputs["age"] + 0.20 * inputs["value"])
@@ -391,8 +707,7 @@ def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
                f"delay costs ${cod:,.2f}/h ({cod_src}); "
                f"waiting {wait_h:.1f}h ~= ${cod * wait_h:,.2f} so far"
                + ("; synthesized from needs_human check-in" if synthesized
-                  else "")
-               + ("; UNKNOWN event treated as gate" if unknown_event else ""))
+                  else "") + note)
     return {"id": did, "class": cls, "question": p.get("question", ""),
             "options": p.get("options") or [], "scope": p.get("scope", ""),
             "evidence": p.get("evidence") or [],
@@ -403,7 +718,10 @@ def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
             "cost_of_delay_source": cod_src,
             "waiting_hours": round(wait_h, 3),
             "delay_cost_so_far": round(cod * wait_h, 2),
-            "explain": explain, "synthesized": synthesized}
+            "explain": explain, "synthesized": synthesized,
+            **_binding(p),
+            "invalid_events": [{"event": iv["event"],
+                                "reason": iv["reason"]} for iv in invalid]}
 
 
 # ---------------------------------------------------------------- DAG
@@ -603,8 +921,110 @@ def what_if(events, checkins, did, choice=None, wait_hours=24, now=None):
 
 
 # ---------------------------------------------------------------- auto-unblock
+def _own_ids(p):
+    own = {p.get("actor"), p.get("lane")}
+    if p.get("agent") and p.get("lane"):
+        own.add(f"{p['agent']}/{p['lane']}")
+    return {x for x in own if isinstance(x, str) and x}
+
+
+def _strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _strings(v)
+
+
+def _action_params_reasons(p, action):
+    """Structured per-action validation: the receipt authorises exactly
+    these params, so params are where blast radius is bounded. Unknown
+    or missing keys refuse -- a novel variant is a human decision."""
+    params = p.get("action_params")
+    if not isinstance(params, dict):
+        return ["action_params missing/not an object (structured "
+                "target required; free-text scope authorises nothing)"]
+    spec = {
+        "retry-idempotent-read": {"method", "target"},
+        "requeue-failed-job": {"job_id", "idempotency_key", "inputs_hash"},
+        "clear-stale-lock": {"lock_path", "owner", "stale_seconds"},
+        "delete-own-temp": {"path", "owner"},
+        "restart-own-worker": {"worker"},
+    }[action]
+    reasons = []
+    if set(params) != spec:
+        reasons.append(f"action_params keys {sorted(params)} != "
+                       f"required {sorted(spec)} for {action}")
+        return reasons
+    own = _own_ids(p)
+
+    def _clean_str(v, field, maxlen=512):
+        if not isinstance(v, str) or not v or len(v) > maxlen \
+                or any(c.isspace() or ord(c) < 32 for c in v):
+            reasons.append(f"{field} must be a non-empty string "
+                           f"without whitespace/control, <={maxlen} chars")
+            return False
+        return True
+
+    if action == "retry-idempotent-read":
+        if str(params["method"]).upper() not in ("GET", "HEAD"):
+            reasons.append(f"method {params['method']!r} is not a "
+                           f"read-only GET/HEAD")
+        if _clean_str(params["target"], "target") \
+                and "://" in params["target"] \
+                and not params["target"].startswith(("http://", "https://")):
+            reasons.append("target URL scheme is not http/https")
+    elif action == "requeue-failed-job":
+        if not isinstance(params["job_id"], str) \
+                or not NAME.match(params["job_id"]):
+            reasons.append("job_id is not a plain identifier")
+        _clean_str(params["idempotency_key"], "idempotency_key", 128)
+        if not isinstance(params["inputs_hash"], str) \
+                or not _HEX64.match(params["inputs_hash"]):
+            reasons.append("inputs_hash must be sha256 hex (identical "
+                           "inputs, bound)")
+    elif action == "clear-stale-lock":
+        lp = params["lock_path"]
+        if _clean_str(lp, "lock_path"):
+            if ".." in lp.split("/"):
+                reasons.append("lock_path contains ..")
+            if "lock" not in lp.rsplit("/", 1)[-1]:
+                reasons.append("lock_path basename does not name a lock")
+        if params["owner"] not in own:
+            reasons.append(f"lock owner {params['owner']!r} is not the "
+                           f"proposing lane {sorted(own)} (own locks only)")
+        stale = params["stale_seconds"]
+        if not isinstance(stale, (int, float)) \
+                or isinstance(stale, bool) or not 60 <= stale <= 86400:
+            reasons.append("stale_seconds must be within [60, 86400]")
+    elif action == "delete-own-temp":
+        path = params["path"]
+        if _clean_str(path, "path"):
+            segs = [x for x in path.split("/") if x not in ("", ".")]
+            if ".." in segs:
+                reasons.append("path contains ..")
+            temp_at = [i for i, x in enumerate(segs)
+                       if x in ("tmp", "temp", "scratch", ".tmp")]
+            if not temp_at or temp_at[-1] >= len(segs) - 1:
+                reasons.append("path is not a file under a "
+                               "tmp/temp/scratch directory (own temp only)")
+        if params["owner"] not in own:
+            reasons.append(f"temp owner {params['owner']!r} is not the "
+                           f"proposing lane {sorted(own)} (own temp only)")
+    elif action == "restart-own-worker":
+        if params["worker"] not in own:
+            reasons.append(f"worker {params['worker']!r} is not the "
+                           f"proposing lane {sorted(own)} (own worker only)")
+    return reasons
+
+
 def auto_unblock_check(p, now):
-    """(ok, reasons) -- every allowlist condition, fail toward human."""
+    """(ok, reasons) -- every allowlist condition, fail toward human.
+    Explicit declarations required: absence of reversible/idempotent/
+    outward evidence is a refusal, not a pass."""
     reasons = []
     action = p.get("action") or p.get("auto_action")
     if p.get("class") != "auto":
@@ -612,127 +1032,361 @@ def auto_unblock_check(p, now):
     if action not in AUTO_ALLOWLIST:
         reasons.append(f"action {action!r} not on allowlist "
                        f"{sorted(AUTO_ALLOWLIST)}")
-    if p.get("reversible") is False:
-        reasons.append("declared irreversible")
-    if p.get("outward") is True:
-        reasons.append("declared outward effect")
-    if p.get("idempotent") is False:
-        reasons.append("declared non-idempotent")
-    text = f"{p.get('question', '')} {p.get('scope', '')}".lower()
-    hit = [w for w in GATE_WORDS if w in text]
-    # allowlisted delete-own-temp may say "temp"; gate words still refuse
+    else:
+        reasons += _action_params_reasons(p, action)
+    if not isinstance(p.get("actor"), str) or not p["actor"]:
+        reasons.append("proposer actor missing")
+    if not isinstance(p.get("question"), str) or not p["question"].strip():
+        reasons.append("question missing")
+    if not isinstance(p.get("scope"), str) or not p["scope"].strip():
+        reasons.append("scope missing")
+    if p.get("reversible") is not True:
+        reasons.append("reversible is not explicitly true")
+    if p.get("outward") is not False:
+        reasons.append("outward is not explicitly false")
+    if p.get("idempotent") is not True:
+        reasons.append("idempotent is not explicitly true")
+    evidence = p.get("evidence")
+    if not isinstance(evidence, list) or not evidence \
+            or not all(isinstance(e, str) and e for e in evidence):
+        reasons.append("evidence must be a non-empty list of strings")
+    text = " ".join(_strings([p.get("question"), p.get("scope"),
+                              p.get("options"), p.get("evidence"),
+                              p.get("action_params")])).lower()
+    hit = sorted(set(_GATE_RE.findall(text)))
     if hit:
-        reasons.append(f"gate words in scope: {hit}")
+        reasons.append(f"gate words in question/scope/options/evidence/"
+                       f"action_params: {hit}")
     expires = _num(p, "expires_ts")
-    if expires is not None and now >= expires:
+    if expires is None:
+        reasons.append("expires_ts missing (no standing auto authorisation)")
+    elif now >= expires:
         reasons.append("expired")
-    attempt = int(_num(p, "attempt") or 1)
-    max_attempts = int(_num(p, "max_attempts") or 3)
-    if attempt > max_attempts:
-        reasons.append(f"attempt {attempt} > max {max_attempts}")
+    attempt, max_attempts = p.get("attempt", 1), p.get("max_attempts", 3)
+    if not all(isinstance(x, int) and not isinstance(x, bool)
+               for x in (attempt, max_attempts)) \
+            or not 1 <= attempt <= max_attempts <= 10:
+        reasons.append(f"attempt/max_attempts {attempt!r}/"
+                       f"{max_attempts!r} outside 1<=attempt<=max<=10")
     return (not reasons), reasons
 
 
+def _receipt_id(p):
+    action = p.get("action") or p.get("auto_action")
+    return (f"{p.get('id')}:{action}:{p.get('attempt', 1)}:"
+            f"{proposal_hash(p)[:16]}")
+
+
+def _receipt_invalid_reason(p, row):
+    """Re-validate an auto_unblocked row against its proposal. Only
+    receipts the executor path could have minted -- bound hashes,
+    policy actor, executor via, deterministic receipt_id, exact undo,
+    identical action_params, proposal passing allowlist validation at
+    receipt time -- settle a decision. Anything else is forged-looking
+    and ignored (trusted-host limit: a byte-perfect forgery by a raw
+    log writer is indistinguishable; see module docstring)."""
+    action = row.get("action")
+    if action not in AUTO_ALLOWLIST:
+        return f"auto_unblocked action {action!r} not on allowlist"
+    if action != (p.get("action") or p.get("auto_action")):
+        return "auto_unblocked action != proposed action"
+    if row.get("actor") != f"policy:{action}":
+        return "auto_unblocked actor is not the allowlist policy"
+    if row.get("via") != EXECUTOR_VIA:
+        return "auto_unblocked not minted by the allowlist executor path"
+    if row.get("receipt_id") != _receipt_id(p):
+        return "auto_unblocked receipt_id mismatch"
+    if row.get("undo") != AUTO_ALLOWLIST[action]:
+        return "auto_unblocked undo mismatch"
+    if row.get("action_params") != p.get("action_params"):
+        return "auto_unblocked action_params != proposed action_params"
+    ts = _num(row, "ts")
+    if ts is None:
+        return "auto_unblocked ts missing"
+    ok, reasons = auto_unblock_check(p, int(ts))
+    if not ok:
+        return "auto_unblocked proposal fails allowlist validation: " \
+            + "; ".join(reasons)
+    return None
+
+
+def _is_human_actor(actor):
+    return actor == "human" or (isinstance(actor, str)
+                                 and actor.startswith("human:"))
+
+
+def _event_invalid_reason(st, r):
+    """None iff r is a valid transition from st. See decision_state."""
+    ev = r.get("event")
+    if ev == "proposed":
+        if st["proposal"] is None:
+            return None
+        p = st["proposal"]
+        if r.get("question") == p.get("question") \
+                and r.get("scope") == p.get("scope"):
+            return "duplicate proposal ignored (first proposal wins)"
+        return ("duplicate proposal with different question/scope "
+                "ignored: cannot resurrect or re-scope "
+                f"{r.get('id')!r} (first proposal wins)")
+    if ev not in KNOWN_EVENTS:
+        return f"unknown event {ev!r} ignored (fail toward human)"
+    p = st["proposal"]
+    if p is None:
+        return f"{ev} without a prior proposal ignored"
+    reason = _binding_reason(p, r)
+    if reason:
+        return reason + "; ignored, decision stays pending"
+    phase = st["phase"]
+    if ev in ("decided", "rejected", "expired", "auto_unblocked"):
+        if phase != "proposed":
+            return f"{ev} after terminal {phase} ignored (absorbing)"
+    elif ev == "superseded":
+        if phase == "auto_unblocked":
+            receipt = _valid_event(st, "auto_unblocked")
+            if r.get("undo_of") != receipt.get("receipt_id"):
+                return "superseded undo does not name the live receipt"
+        elif phase != "proposed":
+            return f"superseded after terminal {phase} ignored (absorbing)"
+    elif ev == "executed":
+        if phase not in ("decided", "auto_unblocked"):
+            return f"executed from {phase} ignored"
+        if not isinstance(r.get("idempotency_key"), str) \
+                or not r["idempotency_key"]:
+            return "executed without idempotency_key ignored"
+    elif ev == "verified":
+        if phase not in ("decided", "auto_unblocked", "executed"):
+            return f"verified from {phase} ignored"
+        if not isinstance(r.get("check"), str) or not r["check"]:
+            return "verified without check ignored"
+    if ev == "decided":
+        keys = [o.get("key") for o in p.get("options") or []
+                if isinstance(o, dict)]
+        if r.get("choice") not in keys:
+            return f"decided choice {r.get('choice')!r} not in options"
+        if not _is_human_actor(r.get("actor")):
+            return "decided actor is not human (lane cannot approve itself)"
+        if not isinstance(r.get("via"), str) or not r["via"]:
+            return "decided without via ignored"
+        expires, ts = _num(p, "expires_ts"), _num(r, "ts")
+        if expires is not None and ts is not None and ts >= expires:
+            return "decided at/after expiry ignored (silence != consent)"
+    elif ev in ("rejected", "superseded"):
+        if not _is_human_actor(r.get("actor")):
+            return f"{ev} actor is not human"
+    elif ev == "expired":
+        if not (_is_human_actor(r.get("actor"))
+                or str(r.get("actor", "")).startswith("policy:")):
+            return "expired actor is not human/policy"
+    elif ev == "auto_unblocked":
+        return _receipt_invalid_reason(p, r)
+    return None
+
+
 def auto_unblock(path, now=None, apply=False):
-    """Dry-run by default. --apply appends an auto_unblocked receipt
-    (hash-chained, idempotent: already-unblocked ids are skipped) naming
-    the policy and the undo. Recording the receipt is all this module
-    does -- the fleet executes the allowlisted action itself."""
+    """Allowlist executor path. Dry-run by default (writes nothing).
+    --apply re-validates every candidate against fresh state under
+    the append lock and appends hash-bound auto_unblocked receipts
+    (idempotent: already-settled ids are not candidates). Recording
+    the receipt is all this module does -- the fleet executes the
+    allowlisted action itself, with exactly the validated params."""
     now = int(time.time()) if now is None else int(now)
-    events = read_rows(path)
-    receipts = []
-    for did, st in decision_state(events).items():
-        p, latest = st["proposal"], st["latest"]
-        if p is None or latest.get("event") in TERMINAL_EVENTS:
-            continue
-        if p.get("class") != "auto" and not (p.get("action")
-                                             or p.get("auto_action")):
-            continue
-        ok, reasons = auto_unblock_check(p, now)
-        action = p.get("action") or p.get("auto_action")
-        receipt = {"id": did, "action": action, "ok": ok,
-                   "reasons": reasons,
-                   "undo": AUTO_ALLOWLIST.get(action),
-                   "mode": "apply" if apply else "dry-run",
-                   "receipt_id": f"{did}:{action}:"
-                                 f"{int(_num(p, 'attempt') or 1)}"}
-        if ok and apply:
-            stored = append_row(path, {
-                "v": 1, "id": did, "event": "auto_unblocked", "ts": now,
-                "actor": f"policy:{action}", "action": action,
-                "receipt_id": receipt["receipt_id"],
-                "undo": AUTO_ALLOWLIST[action],
-                "note": "allowlisted auto-unblock receipt; reversible"})
-            receipt["hash"] = stored["hash"]
-        receipts.append(receipt)
-    return receipts
+
+    def candidates(events):
+        out = []
+        for did, st in decision_state(events).items():
+            p = st["proposal"]
+            if p is None or st["phase"] != "proposed":
+                continue
+            if p.get("class") != "auto" and not (p.get("action")
+                                                 or p.get("auto_action")):
+                continue
+            ok, reasons = auto_unblock_check(p, now)
+            action = p.get("action") or p.get("auto_action")
+            out.append((p, {"id": did, "action": action, "ok": ok,
+                            "reasons": reasons,
+                            "undo": AUTO_ALLOWLIST.get(action),
+                            "mode": "apply" if apply else "dry-run",
+                            "receipt_id": _receipt_id(p),
+                            **_binding(p)}))
+        return out
+
+    if not apply:
+        return [rec for _, rec in candidates(read_rows(path))]
+
+    def builder(events):
+        rows, receipts = [], []
+        for p, rec in candidates(events):
+            receipts.append(rec)
+            if rec["ok"]:
+                action = rec["action"]
+                rows.append({
+                    "v": 1, "id": rec["id"], "event": "auto_unblocked",
+                    "ts": now, "actor": f"policy:{action}",
+                    "action": action,
+                    "action_params": p.get("action_params"),
+                    "receipt_id": rec["receipt_id"],
+                    "undo": AUTO_ALLOWLIST[action], "via": EXECUTOR_VIA,
+                    **_binding(p),
+                    "note": "allowlisted auto-unblock receipt; reversible"})
+
+        def result(stored):
+            by_id = {r["id"]: r for r in stored}
+            for rec in receipts:
+                if rec["id"] in by_id:
+                    rec["hash"] = by_id[rec["id"]]["hash"]
+            return receipts
+        return rows, result
+
+    return _transact(path, builder, privileged=True)
 
 
 def undo_auto_unblock(path, did, actor="human", now=None):
-    """Reverse an auto-unblock receipt by appending a superseding event
-    (history is never edited)."""
+    """Reverse an auto-unblock receipt by appending a bound superseding
+    event (history is never edited). Idempotent: repeating the undo
+    returns the recorded supersede and appends nothing."""
     now = int(time.time()) if now is None else int(now)
-    st = decision_state(read_rows(path)).get(did)
-    if not st or st["latest"].get("event") != "auto_unblocked":
-        raise DecisionError(f"{did!r} has no live auto-unblock to undo", 4)
-    return append_row(path, {
-        "v": 1, "id": did, "event": "superseded", "ts": now, "actor": actor,
-        "note": f"undo of {st['latest'].get('receipt_id', did)}: "
-                f"{st['latest'].get('undo', 'see receipt')}"})
+    if not _is_human_actor(actor):
+        raise DecisionError("undo actor must be human", 4)
+
+    def builder(events):
+        st = decision_state(events).get(did)
+        if not st or st["proposal"] is None:
+            raise DecisionError(f"unknown decision {did!r}", 4)
+        receipt = _valid_event(st, "auto_unblocked")
+        if st["phase"] == "superseded" and receipt is not None:
+            undo = _valid_event(st, "superseded")
+            if undo.get("undo_of") == receipt.get("receipt_id"):
+                return [], undo  # idempotent repeat
+        if st["phase"] != "auto_unblocked" or receipt is None:
+            raise DecisionError(
+                f"{did!r} has no live auto-unblock to undo", 4)
+        return [{"v": 1, "id": did, "event": "superseded", "ts": now,
+                 "actor": actor, "undo_of": receipt.get("receipt_id"),
+                 **_binding(st["proposal"]),
+                 "note": f"undo of {receipt.get('receipt_id', did)}: "
+                         f"{receipt.get('undo', 'see receipt')}"}], \
+            lambda stored: stored[0]
+
+    return _transact(path, builder, privileged=True)
 
 
 # ---------------------------------------------------------------- act
 def act(path, did, action, choice=None, actor="human", now=None,
-        redirect_to=None, question=None, scope=None):
-    """approve | reject | redirect a pending decision. Approve records
-    the choice + scope_hash of exactly what was approved (a tap covers
-    exactly its scope); redirect supersedes and re-proposes."""
+        redirect_to=None, question=None, scope=None,
+        expected_scope_hash=None, expected_question_hash=None,
+        expected_proposal_hash=None):
+    """approve | reject | redirect a pending decision, hash-bound.
+
+    The human surface passes the hashes from the card it displayed
+    (queue items carry them); any mismatch with the proposal on
+    record refuses -- a tap covers exactly the scope/question seen.
+    Terminal acts are idempotent: repeating the same approve/reject/
+    redirect returns the recorded row and appends nothing (no
+    resurrect, no double-decide); a different act on a terminal id
+    is refused. Validation re-runs on fresh state under the lock."""
     now = int(time.time()) if now is None else int(now)
     if action not in ("approve", "reject", "redirect"):
         raise DecisionError(f"bad action {action!r}", 2)
-    st = decision_state(read_rows(path)).get(did)
-    if not st or st["proposal"] is None:
-        raise DecisionError(f"unknown decision {did!r}", 4)
-    p, latest = st["proposal"], st["latest"]
-    if latest.get("event") in TERMINAL_EVENTS:
-        raise DecisionError(f"{did!r} already {latest.get('event')}", 4)
-    expires = _num(p, "expires_ts")
-    if expires is not None and now >= expires:
-        raise DecisionError(f"{did!r} expired; re-propose, do not decide", 4)
-    if action == "approve":
-        keys = [o.get("key") for o in p.get("options") or []]
-        if choice is None:
-            choice = next((o["key"] for o in p.get("options") or []
-                           if o.get("default")), None)
-        if choice not in keys:
-            raise DecisionError(f"choice {choice!r} not in options {keys}", 2)
-        return append_row(path, {
-            "v": 1, "id": did, "event": "decided", "ts": now, "actor": actor,
-            "choice": choice, "scope_hash": scope_hash(p.get("scope", "")),
-            "via": "decision.py act approve"})
-    if action == "reject":
-        return append_row(path, {
-            "v": 1, "id": did, "event": "rejected", "ts": now,
-            "actor": actor, "note": "rejected; nothing executed"})
-    # redirect
-    n = 1 + sum(1 for e in read_rows(path)
-                if str(e.get("id", "")).startswith(did + "-r"))
-    new_id = f"{did}-r{n}"
-    append_row(path, {"v": 1, "id": did, "event": "superseded", "ts": now,
-                      "actor": actor, "supersedes": did,
-                      "note": f"redirected to {new_id}"
-                              + (f" ({redirect_to})" if redirect_to else "")})
-    new_p = {k: v for k, v in p.items()
-             if k not in ("hash", "prev_hash", "event", "ts", "actor", "id")}
-    new_p.update({"v": 1, "id": new_id, "event": "proposed", "ts": now,
-                  "actor": actor, "supersedes": did})
-    if question:
-        new_p["question"] = question
-    if scope:
-        new_p["scope"] = scope
-    if redirect_to:
-        new_p["redirected_to"] = redirect_to
-    return append_row(path, new_p)
+    if not _is_human_actor(actor):
+        raise DecisionError(
+            "act actor must be human (a lane cannot decide its own "
+            "gate); the recording surface authenticates the human", 4)
+
+    def builder(events):
+        st = decision_state(events).get(did)
+        if not st or st["proposal"] is None:
+            raise DecisionError(f"unknown decision {did!r}", 4)
+        p, phase = st["proposal"], st["phase"]
+        binding = _binding(p)
+        for label, expected, actual in (
+                ("scope", expected_scope_hash, binding["scope_hash"]),
+                ("question", expected_question_hash,
+                 binding["question_hash"]),
+                ("proposal", expected_proposal_hash,
+                 binding["proposal_hash"])):
+            if expected is not None and expected != actual:
+                raise DecisionError(
+                    f"{did!r} {label} hash mismatch: card showed "
+                    f"{expected}, log holds {actual}; re-read the "
+                    f"queue, do not decide a re-scoped question", 4)
+        # terminal idempotency / absorbing check
+        if phase != "proposed":
+            decided = _valid_event(st, "decided")
+            if action == "approve" and decided is not None:
+                if choice is None or choice == decided.get("choice"):
+                    return [], decided
+                raise DecisionError(
+                    f"{did!r} already decided {decided.get('choice')!r}; "
+                    f"cannot re-decide {choice!r}", 4)
+            if action == "reject" and phase == "rejected":
+                return [], _valid_event(st, "rejected")
+            if action == "redirect" and phase == "superseded":
+                sup = _valid_event(st, "superseded")
+                new_id = sup.get("redirected_to_id")
+                new_st = decision_state(events).get(new_id or "")
+                if new_st and new_st["proposal"] is not None:
+                    np = new_st["proposal"]
+                    if (question is None or question == np.get("question")) \
+                            and (scope is None or scope == np.get("scope")) \
+                            and (redirect_to is None
+                                 or redirect_to == np.get("redirected_to")):
+                        return [], np
+                raise DecisionError(
+                    f"{did!r} already redirected to {new_id!r} with "
+                    f"different terms", 4)
+            raise DecisionError(f"{did!r} already {phase}", 4)
+        expires = _num(p, "expires_ts")
+        if expires is not None and now >= expires:
+            raise DecisionError(
+                f"{did!r} expired; re-propose, do not decide", 4)
+        if action == "approve":
+            keys = [o.get("key") for o in p.get("options") or []
+                    if isinstance(o, dict)]
+            chosen = choice
+            if chosen is None:
+                chosen = next((o["key"] for o in p.get("options") or []
+                               if isinstance(o, dict) and o.get("default")),
+                              None)
+            if chosen not in keys:
+                raise DecisionError(
+                    f"choice {chosen!r} not in options {keys}", 2)
+            return [{"v": 1, "id": did, "event": "decided", "ts": now,
+                     "actor": actor, "choice": chosen, **binding,
+                     "via": "decision.py act approve"}], \
+                lambda stored: stored[0]
+        if action == "reject":
+            return [{"v": 1, "id": did, "event": "rejected", "ts": now,
+                     "actor": actor, **binding,
+                     "note": "rejected; nothing executed"}], \
+                lambda stored: stored[0]
+        # redirect: supersede + re-propose atomically, new id from
+        # fresh state under the lock
+        n = 1 + sum(1 for e in events
+                    if str(e.get("id", "")).startswith(did + "-r"))
+        new_id = f"{did}-r{n}"
+        new_p = {k: v for k, v in p.items()
+                 if k not in ("hash", "prev_hash", "event", "ts", "actor",
+                              "id", "proposal_hash", "scope_hash",
+                              "question_hash", "receipt_id", "undo",
+                              "undo_of", "via")}
+        new_p.update({"v": 1, "id": new_id, "event": "proposed",
+                      "ts": now, "actor": actor, "supersedes": did})
+        if question:
+            new_p["question"] = question
+        if scope:
+            new_p["scope"] = scope
+        if (question or scope) and new_p.get("class") == "auto":
+            new_p["class"] = "gate"  # re-scoped auto is a new human gate
+        if redirect_to:
+            new_p["redirected_to"] = redirect_to
+        return [{"v": 1, "id": did, "event": "superseded", "ts": now,
+                 "actor": actor, "supersedes": did,
+                 "redirected_to_id": new_id, **binding,
+                 "note": f"redirected to {new_id}"
+                         + (f" ({redirect_to})" if redirect_to else "")},
+                new_p], lambda stored: stored[1]
+
+    return _transact(path, builder, privileged=True)
 
 
 # ---------------------------------------------------------------- done->next
@@ -771,18 +1425,22 @@ def next_assignments(checkins, now=None):
 
 def apply_next(checkins_path, now=None):
     """Append working check-ins for next assignments (idempotent: a
-    target already working/done is skipped by next_assignments)."""
+    target already working/done is skipped by next_assignments).
+    Assignments are computed on fresh state under the append lock."""
     now = int(time.time()) if now is None else int(now)
-    checkins = read_rows(checkins_path)
-    seq = max((int(_num(r, "seq") or 0) for r in checkins), default=0)
-    applied = []
-    for a in next_assignments(checkins, now):
-        seq += 1
-        applied.append(append_row(checkins_path, {
-            "agent": a["agent"], "lane": a["lane"], "status": "working",
-            "note": f"auto-assigned: {a['reason']}", "ts": now, "seq": seq,
-            "assigned_from": a["from"]}))
-    return applied
+
+    def builder(checkins):
+        seq = max((int(_num(r, "seq") or 0) for r in checkins), default=0)
+        rows = []
+        for a in next_assignments(checkins, now):
+            seq += 1
+            rows.append({
+                "agent": a["agent"], "lane": a["lane"], "status": "working",
+                "note": f"auto-assigned: {a['reason']}", "ts": now,
+                "seq": seq, "assigned_from": a["from"]})
+        return rows, lambda stored: stored
+
+    return _transact(checkins_path, builder)
 
 
 # ---------------------------------------------------------------- CLI
@@ -822,10 +1480,27 @@ def main(argv=None):
     ac.add_argument("--actor", default="human")
     ac.add_argument("--redirect-to"); ac.add_argument("--question")
     ac.add_argument("--scope")
+    ac.add_argument("--expect-scope-hash")
+    ac.add_argument("--expect-question-hash")
+    ac.add_argument("--expect-proposal-hash")
     wi = sub.add_parser("what-if"); wi.add_argument("id")
     wi.add_argument("--choice"); wi.add_argument("--wait-hours", type=float,
                                                  default=24)
-    sub.add_parser("audit")
+    aud = sub.add_parser("audit")
+    aud.add_argument("--anchor", help="anchor file (default: "
+                     "<decisions>.anchor.json)")
+    aud.add_argument("--expect-head", help="external anchor head hash")
+    aud.add_argument("--expect-rows", type=int,
+                     help="external anchor row count")
+    aud.add_argument("--allow-unanchored", action="store_true",
+                     help="chain-only audit (truncation/rewrite "
+                          "undetectable); default fails closed")
+    aud.add_argument("--write-anchor", action="store_true",
+                     help="operator: anchor current head after review "
+                          "(compare the printed external anchor first)")
+    aud.add_argument("--print-anchor", action="store_true",
+                     help="print only the external anchor line to "
+                          "copy off-host")
     a = ap.parse_args(argv)
     now = a.now if a.now is not None else int(time.time())
     try:
@@ -882,7 +1557,11 @@ def main(argv=None):
         elif a.cmd == "act":
             _emit(act(a.decisions, a.id, a.action, choice=a.choice,
                       actor=a.actor, now=now, redirect_to=a.redirect_to,
-                      question=a.question, scope=a.scope), a.json)
+                      question=a.question, scope=a.scope,
+                      expected_scope_hash=a.expect_scope_hash,
+                      expected_question_hash=a.expect_question_hash,
+                      expected_proposal_hash=a.expect_proposal_hash),
+                  a.json)
         elif a.cmd == "what-if":
             w = what_if(events, checkins, a.id, a.choice, a.wait_hours, now)
             _emit(w, a.json,
@@ -891,11 +1570,22 @@ def main(argv=None):
                   f"${w['delay_cost_if_wait']:,.2f} "
                   f"(inputs {w['inputs']}); {w['note']}")
         elif a.cmd == "audit":
-            v = verify_chain(events)
-            _emit(v, a.json,
-                  f"audit ok={v['ok']} checked={v['checked']} "
-                  f"unverified_legacy={v['unverified_legacy']} "
-                  f"bad_line={v['bad_line']}: {v['reason']}")
+            if a.write_anchor:
+                write_anchor(a.decisions)
+            v = audit_log(a.decisions, anchor_file=a.anchor,
+                          expected_head=a.expect_head,
+                          expected_rows=a.expect_rows,
+                          allow_unanchored=a.allow_unanchored)
+            if a.print_anchor and not a.json:
+                print(v["external_anchor"])
+            else:
+                _emit(v, a.json,
+                      f"audit ok={v['ok']} anchored={v['anchored']} "
+                      f"checked={v['checked']} "
+                      f"unverified_legacy={v['unverified_legacy']} "
+                      f"bad_line={v['bad_line']} "
+                      f"invalid_events={len(v['invalid_events'])}: "
+                      f"{v['reason']}\n{v['external_anchor']}")
             return 0 if v["ok"] else 1
     except DecisionError as e:
         print(f"decision: {e}", file=sys.stderr)

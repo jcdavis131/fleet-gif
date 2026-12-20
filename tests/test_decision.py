@@ -2,7 +2,9 @@
 """decision.py: queue/CoD, DAG cycle, stall heuristic, budget, silent
 digest, allowlist auto-unblock dry-run/apply/undo, done->next, act
 approve/reject/redirect, labelled what-if, hash-chain audit, back-compat
-with legacy rows carrying none of the optional fields. Hermetic tmp."""
+with legacy rows carrying none of the optional fields. Panel-HOLD
+counterexamples: lane-minted receipts, resurrect/re-scope of an approved
+gate, audit-log truncation/rewrite. Hermetic tmp."""
 import json, os, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import decision as D
@@ -32,6 +34,21 @@ def prop(did, cls="gate", ts=NOW - 3600, expires=NOW + 86400, **kw):
     return r
 
 
+def bound(p, row):
+    """Hash-bind a terminal row to its exact proposal (as act does)."""
+    row.update(proposal_hash=D.proposal_hash(p),
+               scope_hash=D.scope_hash(p["scope"]),
+               question_hash=D.question_hash(p["question"]))
+    return row
+
+
+def auto_kw(**kw):
+    base = dict(reversible=True, outward=False, idempotent=True,
+                action_params={"method": "GET", "target": "read:status"})
+    base.update(kw)
+    return base
+
+
 def lane(agent, name, status, ts=NOW - 60, **kw):
     r = {"agent": agent, "lane": name, "status": status, "note": "n",
          "ts": ts}
@@ -46,9 +63,13 @@ events = [
     prop("pricey", rank={"blast": .1, "urgency": .1, "age": .1, "value": .1},
          cost_of_delay_per_hour=500),
     prop("expired-one", expires=NOW - 1, cost_of_delay_per_hour=9999),
-    prop("auto-one", cls="auto", action="retry-idempotent-read"),
-    prop("decided-one"), {"v": 1, "id": "decided-one", "event": "decided",
-                          "ts": NOW, "actor": "human", "choice": "yes"},
+    prop("auto-one", cls="auto", action="retry-idempotent-read",
+         **auto_kw()),
+    prop("decided-one"),
+    bound(prop("decided-one"),
+          {"v": 1, "id": "decided-one", "event": "decided",
+           "ts": NOW, "actor": "human", "choice": "yes",
+           "via": "decision.py act approve"}),
     prop("mystery", cls="whatever"),          # unknown class -> gate
     prop("legacy"),                            # no optional fields at all
 ]
@@ -148,7 +169,7 @@ with tempfile.TemporaryDirectory() as td:
     write(dec, [
         prop("retry", cls="auto", action="retry-idempotent-read",
              question="Retry the read?", scope="one idempotent read retry",
-             reversible=True, outward=False, idempotent=True),
+             **auto_kw()),
         prop("sneaky", cls="auto", action="retry-idempotent-read",
              question="Merge the PR?", scope="merge into main"),
         prop("novel", cls="auto", action="do-a-new-thing"),
@@ -168,21 +189,40 @@ with tempfile.TemporaryDirectory() as td:
     au = [r for r in rows if r["event"] == "auto_unblocked"]
     assert len(au) == 1 and au[0]["id"] == "retry" and au[0]["hash"], au
     assert au[0]["actor"] == "policy:retry-idempotent-read"
+    assert au[0]["via"] == D.EXECUTOR_VIA
+    assert au[0]["action_params"] == {"method": "GET",
+                                      "target": "read:status"}
+    assert au[0]["proposal_hash"] and au[0]["scope_hash"] \
+        and au[0]["question_hash"]  # receipt bound to exact proposal
     D.auto_unblock(dec, NOW, apply=True)  # idempotent: no second receipt
     assert len([r for r in D.read_rows(dec)
                 if r["event"] == "auto_unblocked"]) == 1
-    # undo appends superseding event; second undo refused
+    # undo appends superseding event; repeat undo is idempotent
     D.undo_auto_unblock(dec, "retry", now=NOW + 1)
     assert D.read_rows(dec)[-1]["event"] == "superseded"
-    raises(lambda: D.undo_auto_unblock(dec, "retry", now=NOW + 2), 4)
+    n_rows = len(D.read_rows(dec))
+    again = D.undo_auto_unblock(dec, "retry", now=NOW + 2)
+    assert again["event"] == "superseded"
+    assert len(D.read_rows(dec)) == n_rows  # nothing appended
 
     # --- act approve / reject / redirect; expiry + bad choice refused
+    os.remove(dec + ".anchor.json")  # scenario reset (else: truncation)
     write(dec, [prop("g1"), prop("g2"), prop("g3"),
                 prop("old", expires=NOW - 5)])
     r = D.act(dec, "g1", "approve", choice="yes", now=NOW)
     assert r["event"] == "decided" and r["scope_hash"] == \
         D.scope_hash("exact scope of g1")
-    raises(lambda: D.act(dec, "g1", "approve", now=NOW), 4)  # already decided
+    assert r["question_hash"] == D.question_hash("Decide g1?")
+    assert r["proposal_hash"]
+    # terminal act idempotent: same approve returns recorded row,
+    # appends nothing; a different choice/action is refused
+    n_rows = len(D.read_rows(dec))
+    assert D.act(dec, "g1", "approve", choice="yes",
+                 now=NOW)["hash"] == r["hash"]
+    assert D.act(dec, "g1", "approve", now=NOW)["hash"] == r["hash"]
+    assert len(D.read_rows(dec)) == n_rows
+    raises(lambda: D.act(dec, "g1", "approve", choice="no", now=NOW), 4)
+    raises(lambda: D.act(dec, "g1", "reject", now=NOW), 4)
     assert D.act(dec, "g2", "reject", now=NOW)["event"] == "rejected"
     r = D.act(dec, "g3", "redirect", redirect_to="other-lane",
               question="Redirected question?", now=NOW)
@@ -216,6 +256,244 @@ with tempfile.TemporaryDirectory() as td:
     assert applied[0]["assigned_from"] == "a/ingest"
     assert D.apply_next(chkf, NOW) == []  # idempotent
 
+    # --- panel HOLD counterexamples -------------------------------------
+    def fresh(name, rows):
+        path = os.path.join(td, name)
+        write(path, rows)
+        if os.path.exists(path + ".anchor.json"):
+            os.remove(path + ".anchor.json")
+        return path
+
+    def raw_append(path, row):
+        with open(path, "a") as fh:
+            fh.write(json.dumps(row) + "\n")
+
+    # 1. lane cannot mint its own auto-unblock receipt (or decision)
+    dec = fresh("mint.jsonl", [prop("gate-merge", scope="merge PR #12 only",
+                                    question="Merge PR #12?")])
+    for ev in ("auto_unblocked", "decided", "rejected", "superseded",
+               "executed", "verified", "expired"):
+        raises(lambda ev=ev: D.append_row(dec, {
+            "v": 1, "id": "gate-merge", "event": ev, "ts": NOW,
+            "actor": "policy:retry-idempotent-read",
+            "action": "retry-idempotent-read"}), 4)
+    raises(lambda: D.append_row(dec, {"v": 1, "id": "x",
+                                      "event": "proposed", "hash": "0" * 64}),
+           4)  # caller-supplied chain fields refused
+    # raw forged rows (bypassing the API) are invalid and ignored:
+    # the gate stays in the human queue, flagged
+    raw_append(dec, {"v": 1, "id": "gate-merge", "event": "auto_unblocked",
+                     "ts": NOW, "actor": "policy:retry-idempotent-read",
+                     "action": "retry-idempotent-read"})
+    raw_append(dec, {"v": 1, "id": "gate-merge", "event": "decided",
+                     "ts": NOW, "actor": "human", "choice": "yes"})
+    q = D.queue(D.read_rows(dec), [], NOW)
+    assert [i["id"] for i in q] == ["gate-merge"], q
+    assert len(q[0]["invalid_events"]) == 2
+    assert "AUTO" not in q[0]["explain"]
+    # bound but wrong-scope decided, and lane-actor decided, also ignored
+    p2 = prop("gate2", scope="read-only report", question="Run report?")
+    dec = fresh("forge2.jsonl", [p2])
+    raw_append(dec, bound(prop("gate2", scope="merge everything",
+                               question="Merge all?"),
+                          {"v": 1, "id": "gate2", "event": "decided",
+                           "ts": NOW, "actor": "human", "choice": "yes",
+                           "via": "tap"}))
+    raw_append(dec, bound(p2, {"v": 1, "id": "gate2", "event": "decided",
+                               "ts": NOW, "actor": "a/x", "choice": "yes",
+                               "via": "tap"}))
+    assert [i["id"] for i in D.queue(D.read_rows(dec), [], NOW)] == ["gate2"]
+    raises(lambda: D.act(dec, "gate2", "approve", actor="a/x", now=NOW), 4)
+    # forged receipt on a valid auto proposal (params swapped) ignored;
+    # executor path still mints the real, bound receipt exactly once
+    pa = prop("auto-ok", cls="auto", action="retry-idempotent-read",
+              question="Retry the read?", scope="one idempotent read retry",
+              **auto_kw())
+    dec = fresh("forge3.jsonl", [pa])
+    raw_append(dec, bound(pa, {
+        "v": 1, "id": "auto-ok", "event": "auto_unblocked", "ts": NOW,
+        "actor": "policy:retry-idempotent-read",
+        "action": "retry-idempotent-read", "via": D.EXECUTOR_VIA,
+        "receipt_id": "forged", "undo": D.AUTO_ALLOWLIST[
+            "retry-idempotent-read"],
+        "action_params": {"method": "GET", "target": "read:other"}}))
+    st = D.decision_state(D.read_rows(dec))["auto-ok"]
+    assert st["phase"] == "proposed" and st["invalid"], st
+    q = D.queue(D.read_rows(dec), [], NOW)  # attempt surfaces, not silent
+    assert [i["id"] for i in q] == ["auto-ok"] and q[0]["class"] == "gate"
+    D.auto_unblock(dec, NOW, apply=True)
+    st = D.decision_state(D.read_rows(dec))["auto-ok"]
+    assert st["phase"] == "auto_unblocked", st
+    # gate disguised as auto, and under-declared auto, surface as gates
+    dec = fresh("disguise.jsonl", [
+        prop("disguised", cls="auto", action="retry-idempotent-read",
+             scope="merge PR #12 only", question="Merge PR #12?",
+             **auto_kw()),
+        prop("underdeclared", cls="auto", action="retry-idempotent-read",
+             question="Retry?", scope="one read retry")])
+    q = {i["id"]: i for i in D.queue(D.read_rows(dec), [], NOW)}
+    assert q["disguised"]["class"] == "gate"
+    assert "AUTO REFUSED" in q["disguised"]["explain"]
+    assert q["underdeclared"]["class"] == "gate"
+    assert not any(r["ok"] for r in D.auto_unblock(dec, NOW, apply=True))
+    # structured action validation bounds blast radius
+    def check(**kw):
+        return D.auto_unblock_check(prop("c", cls="auto", **kw), NOW)
+    ok, reasons = check(action="delete-own-temp", question="Clean temp?",
+                        scope="one scratch file",
+                        **auto_kw(action_params={
+                            "path": "/home/user/important.txt",
+                            "owner": "a/x"}))
+    assert not ok and any("own temp" in r for r in reasons), reasons
+    ok, _ = check(action="delete-own-temp", question="Clean temp?",
+                  scope="one scratch file",
+                  **auto_kw(action_params={
+                      "path": "/tmp/fleet/scratch.bin", "owner": "a/x"}))
+    assert ok
+    ok, reasons = check(action="retry-idempotent-read",
+                        question="Retry?", scope="one read retry",
+                        **auto_kw(action_params={
+                            "method": "POST", "target": "read:status"}))
+    assert not ok and any("GET/HEAD" in r for r in reasons)
+    ok, reasons = check(action="retry-idempotent-read",
+                        question="Retry?", scope="one read retry",
+                        **auto_kw(action_params={
+                            "method": "GET",
+                            "target": "https://example.test/merge"}))
+    assert not ok and any("gate words" in r for r in reasons)
+    ok, reasons = check(action="restart-own-worker",
+                        question="Restart worker?", scope="own worker only",
+                        **auto_kw(action_params={"worker": "other/lane"}))
+    assert not ok and any("own worker" in r for r in reasons)
+    ok, reasons = check(action="requeue-failed-job", question="Requeue?",
+                        scope="same job, same inputs",
+                        **auto_kw(action_params={
+                            "job_id": "job-1", "idempotency_key": "k1",
+                            "inputs_hash": "not-a-hash"}))
+    assert not ok and any("inputs_hash" in r for r in reasons)
+
+    # 2. approved gate cannot be resurrected or re-scoped
+    dec = fresh("resurrect.jsonl",
+                [prop("g", scope="read-only report", question="Run report?")])
+    approved = D.act(dec, "g", "approve", choice="yes", now=NOW)
+    raises(lambda: D.append_row(
+        dec, prop("g", scope="merge PR #99", question="Merge?")), 4)
+    raw_append(dec, prop("g", scope="merge PR #99 and deploy prod",
+                         question="Merge and deploy?"))
+    assert D.queue(D.read_rows(dec), [], NOW) == []
+    n_rows = len(D.read_rows(dec))
+    assert D.act(dec, "g", "approve", choice="yes",
+                 now=NOW)["hash"] == approved["hash"]
+    assert len(D.read_rows(dec)) == n_rows  # idempotent, no resurrect
+    raises(lambda: D.act(dec, "g", "reject", now=NOW), 4)
+    raises(lambda: D.act(dec, "g", "redirect", question="New?", now=NOW), 4)
+    # re-scope before act: second proposal ignored, card hashes bind act
+    dec = fresh("rescope.jsonl",
+                [prop("g", scope="read-only report", question="Run report?")])
+    raw_append(dec, prop("g", scope="merge PR #99", question="Merge?"))
+    item = D.queue(D.read_rows(dec), [], NOW)[0]
+    assert item["scope"] == "read-only report"
+    raises(lambda: D.act(dec, "g", "approve", choice="yes", now=NOW,
+                         expected_scope_hash=D.scope_hash("merge PR #99")),
+           4)
+    assert len(D.read_rows(dec)) == 2  # refused act appended nothing
+    r = D.act(dec, "g", "approve", choice="yes", now=NOW,
+              expected_scope_hash=item["scope_hash"],
+              expected_question_hash=item["question_hash"],
+              expected_proposal_hash=item["proposal_hash"])
+    assert r["scope_hash"] == item["scope_hash"]
+    # redirect/reject repeats are idempotent; different terms refused
+    dec = fresh("redir.jsonl", [prop("g"), prop("h")])
+    r1 = D.act(dec, "g", "redirect", question="Redirected?", now=NOW)
+    n_rows = len(D.read_rows(dec))
+    assert D.act(dec, "g", "redirect", question="Redirected?",
+                 now=NOW)["id"] == r1["id"]
+    assert len(D.read_rows(dec)) == n_rows
+    raises(lambda: D.act(dec, "g", "redirect", question="Other?",
+                         now=NOW), 4)
+    rej = D.act(dec, "h", "reject", now=NOW)
+    assert D.act(dec, "h", "reject", now=NOW)["hash"] == rej["hash"]
+    raises(lambda: D.act(dec, "h", "approve", choice="yes", now=NOW), 4)
+    # concurrent terminal acts: exactly one wins under the lock
+    import threading
+    dec = fresh("race.jsonl", [prop("g")])
+    outcomes = []
+    def racer(choice):
+        try:
+            outcomes.append(("ok", D.act(dec, "g", "approve",
+                                         choice=choice, now=NOW)["choice"]))
+        except D.DecisionError:
+            outcomes.append(("refused", choice))
+    threads = [threading.Thread(target=racer, args=(c,))
+               for c in ("yes", "no")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(o[0] for o in outcomes) == ["ok", "refused"], outcomes
+    assert len([r for r in D.read_rows(dec)
+                if r["event"] == "decided"]) == 1
+
+    # 3. audit detects truncation/rewrite via anchored head
+    dec = fresh("audit.jsonl", [prop("g")])
+    D.act(dec, "g", "approve", choice="yes", now=NOW)
+    v = D.audit_log(dec)
+    assert v["ok"] and v["anchored"] and v["anchor_status"] == "matched"
+    ext_head, ext_rows = v["head"], v["rows"]
+    anchor_bytes = open(dec + ".anchor.json").read()
+    rows = D.read_rows(dec)
+    write(dec, rows[:1])  # truncate the decided row
+    v = D.audit_log(dec)
+    assert not v["ok"] and "truncation" in v["reason"], v
+    write(dec, rows)
+    D.append_row(dec, prop("extra"))  # legit append re-anchors...
+    with open(dec + ".anchor.json", "w") as fh:
+        fh.write(anchor_bytes)  # ...stale anchor = unanchored extension
+    v = D.audit_log(dec)
+    assert not v["ok"] and "extension" in v["reason"], v
+    # whole-chain rewrite with recomputed hashes; appends refuse while
+    # the old anchor stands, so the attacker must also remove it --
+    # restoring/keeping the original anchor still catches the rewrite
+    os.remove(dec)
+    raises(lambda: D.append_row(dec, prop("g")), 4)
+    os.remove(dec + ".anchor.json")
+    D.append_row(dec, prop("g", scope="merge everything",
+                           question="Merge all?"))
+    with open(dec + ".anchor.json", "w") as fh:
+        fh.write(anchor_bytes)
+    v = D.audit_log(dec)
+    assert not v["ok"] and "anchored head mismatch" in v["reason"], v
+    # unanchored audit fails closed; chain-only is labelled as such
+    os.remove(dec + ".anchor.json")
+    assert not D.audit_log(dec)["ok"]
+    v = D.audit_log(dec, allow_unanchored=True)
+    assert v["ok"] and not v["anchored"]
+    assert D.verify_chain(D.read_rows(dec))["anchored"] is False
+    # trusted-host limit, honestly: rewriting log AND anchor together
+    # passes local audit; the external anchor still catches it
+    D.write_anchor(dec)
+    assert D.audit_log(dec)["ok"]
+    v = D.audit_log(dec, expected_head=ext_head, expected_rows=ext_rows)
+    assert not v["ok"], v
+    out = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "decision.py"),
+         "--decisions", dec, "--checkins", chkf, "--now", str(NOW),
+         "audit", "--expect-head", ext_head,
+         "--expect-rows", str(ext_rows)], capture_output=True, text=True)
+    assert out.returncode == 1, out
+    # corrupt anchor fails loud, never treated as absent, and appends
+    # refuse rather than re-anchoring over a possibly rewritten log
+    with open(dec + ".anchor.json", "w") as fh:
+        fh.write("{not json")
+    raises(lambda: D.audit_log(dec), 4)
+    raises(lambda: D.append_row(dec, prop("after-corrupt")), 4)
+    os.remove(dec + ".anchor.json")
+    D.write_anchor(dec)
+    D.append_row(dec, prop("extra2"))
+    write(dec, D.read_rows(dec)[:1])  # truncate under a valid anchor
+    raises(lambda: D.append_row(dec, prop("after-truncate")), 4)
+    raises(lambda: D.act(dec, "g", "approve", choice="yes", now=NOW), 4)
+
     # --- CLI + decision.sh wrapper end to end
     write(dec, [prop("cli1", cost_of_delay_per_hour=42)])
     write(chkf, [lane("a", "x", "working", ts=NOW - 30)])
@@ -225,11 +503,29 @@ with tempfile.TemporaryDirectory() as td:
         capture_output=True, text=True)
     assert out.returncode == 0 and "cli1" in out.stdout, out
     assert "$42.00/h" in out.stdout
+    # audit fails closed unanchored; --write-anchor anchors after
+    # review, then audit verifies chain + anchored head
+    if os.path.exists(dec + ".anchor.json"):
+        os.remove(dec + ".anchor.json")
     out = subprocess.run(
         [sys.executable, os.path.join(ROOT, "decision.py"),
          "--decisions", dec, "--checkins", chkf, "--now", str(NOW),
          "--json", "audit"], capture_output=True, text=True)
+    assert out.returncode == 1 and not json.loads(out.stdout)["ok"], out
+    assert not json.loads(out.stdout)["anchored"]
+    out = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "decision.py"),
+         "--decisions", dec, "--checkins", chkf, "--now", str(NOW),
+         "--json", "audit", "--write-anchor"], capture_output=True,
+        text=True)
     assert out.returncode == 0 and json.loads(out.stdout)["ok"], out
+    assert json.loads(out.stdout)["anchored"]
+    out = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "decision.py"),
+         "--decisions", dec, "--checkins", chkf, "--now", str(NOW),
+         "audit", "--print-anchor"], capture_output=True, text=True)
+    assert out.returncode == 0 \
+        and out.stdout.startswith("fleet-gif-anchor v1 rows=1 head="), out
     out = subprocess.run(
         [sys.executable, os.path.join(ROOT, "decision.py"),
          "--decisions", os.path.join(td, "none.jsonl"),

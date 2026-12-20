@@ -24,4 +24,9 @@ python3 tests/test_proxy_hardening.py
 python3 tests/test_study_kit.py
 python3 tests/test_packaging_validate.py
 python3 tests/test_windows_parity.py
+python3 tests/test_decision.py
+python3 tests/test_decision_banner.py
+python3 tests/test_bench_decision.py
+python3 tests/test_hotspots.py
+python3 tests/test_bench_formats.py
 echo "ALL PASS"

@@ -20,6 +20,12 @@ Usage:
   python3 arch_fleet.py alt                        # print alt text (triage first)
 Mobile = vertical, <=480px, large text, full-word triage header. Reduced
 motion = one steady frame (no working pulse, no needs_human flash).
+Decision banner: a latest check-in may carry "decision" (the plain-words
+question) and "cod" (cost of delay, $/hr, number or "$50/hr" string).
+The costliest open decision renders as a steady top banner on frame 0,
+"DECIDE FIRST: lane — question ($50/hr)", desktop and mobile alike.
+No decision/cod fields -> no banner, byte-identical board and alt text.
+Micro wire is untouched; this is human-board only.
 Env: FLEET_MOBILE=1, FLEET_REDUCED_MOTION=1, FLEET_ALT=1 (explicit flags
 beat env). Alt sidecars: <out>.alt.txt/.alt.json (board.gif.alt.txt,
 so board.gif/board.png never collide). See docs/ACCESSIBILITY.md.
@@ -28,7 +34,7 @@ Micro wire (v2, codec.py grammar): <wire> <status> [metric] [next-wire]
   status: working|done|blocked|fail|?   (fail -> failed, ? -> needs_human)
 Example: ov fail 79 ca   = spec-v3 gate failed at 79, next is cascade.
 """
-import json, os, re, sys, time
+import json, math, os, re, sys, time
 try:
     import fcntl
 except ImportError:  # Windows: no fcntl; msvcrt byte-range lock, flock shape
@@ -153,8 +159,10 @@ def font(size, bold=False):
 ERRORS = 0
 STALE = 0
 LAST_TS = 0
+LATEST = {}
 def latest_checkins(now=None):
-    global ERRORS, STALE, LAST_TS; ERRORS = MAP_ERROR; STALE = 0; LAST_TS = 0
+    global ERRORS, STALE, LAST_TS, LATEST
+    ERRORS = MAP_ERROR; STALE = 0; LAST_TS = 0; LATEST = {}
     now = int(time.time()) if now is None else now
     latest = {}
     if not os.path.exists(CHECKINS):
@@ -189,7 +197,71 @@ def latest_checkins(now=None):
         ERRORS += 1  # empty SSOT never renders doc statuses green
     elif now - LAST_TS > 3600:
         STALE = 1; ERRORS += 1
+    LATEST = latest
     return latest
+
+
+def _parse_cod(value):
+    """Cost of delay $/hr: number, or string like "$1,250/hr". Anything
+    else (bool, NaN/inf, negative, prose) is no cod, never a crash."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip().lower().removesuffix("/hr").removesuffix("/hour")
+        value = value.strip().lstrip("$").replace(",", "").strip()
+        if not value:
+            return None
+    try:
+        cod = float(value)
+    except (TypeError, ValueError):
+        return None
+    return cod if math.isfinite(cod) and cod >= 0 else None
+
+
+def _decision_of(row):
+    """One check-in's open decision, or None. "decision" is the question
+    in plain words (or {"question": ..., "cod": ...}); "cod" alone falls
+    back to the note. A done lane's decision is closed, not a banner."""
+    if row.get("status") == "done":
+        return None
+    raw, cod = row.get("decision"), _parse_cod(row.get("cod"))
+    question = ""
+    if isinstance(raw, dict):
+        question = raw.get("question") or raw.get("text") or raw.get("ask") or ""
+        if cod is None:
+            cod = _parse_cod(raw.get("cod"))
+    elif isinstance(raw, str):
+        question = raw
+    question = _clean_text(question, 200) if isinstance(question, str) else ""
+    if not question and cod is None:
+        return None
+    if not question:
+        question = _clean_text(row.get("note") or "", 200) or "decision needed"
+    lane = _clean_text(row.get("lane", ""), 64)
+    text = f"DECIDE FIRST: {lane} — {question}"
+    if cod is not None:
+        label = f"${cod:,.0f}" if cod == int(cod) else f"${cod:,.2f}"
+        text += f" ({label}/hr)"
+    return {"lane": lane, "question": question,
+            "cod": (int(cod) if cod is not None and cod == int(cod) else cod),
+            "status": row.get("status"), "text": text,
+            "_rank": (cod is not None, cod or 0.0,
+                      {"needs_human": 3, "blocked": 2, "failed": 1}.get(
+                          row.get("status"), 0),
+                      int(row.get("ts", 0)), int(row.get("seq", 0) or 0))}
+
+
+def top_decision(rows=None):
+    """Costliest open decision among latest check-ins (cod first, then
+    needs_human, then newest; lane A-Z breaks exact ties). Latest-per-lane
+    input means a newer check-in without decision/cod clears the banner."""
+    rows = LATEST.values() if rows is None else rows
+    cands = [d for d in (_decision_of(r) for r in sorted(
+        rows, key=lambda r: str(r.get("lane", "")))) if d]
+    if not cands:
+        return None
+    best = max(cands, key=lambda d: d["_rank"])
+    return {k: v for k, v in best.items() if k != "_rank"}
 
 
 def resolved_cells():
@@ -326,11 +398,41 @@ def _atomic_write(path, data):
     os.replace(tmp, path)
 
 
+def _decision_banner(snap, width, mobile=False):
+    """(lines, height, font size, margin, line height) for the top banner.
+    No decision -> height 0 and every existing pixel stays put. Mobile
+    text is 16px bold (triage size), wrapped, never shrunk to fit."""
+    dec = snap.get("decision") if isinstance(snap, dict) else None
+    size, margin = (16, MOBILE_MARGIN) if mobile else (15, 10)
+    line_h = 21 if mobile else 20
+    if not dec:
+        return [], 0, size, margin, line_h
+    d = ImageDraw.Draw(Image.new("RGB", (width, 8)))
+    lines = _wrap(d, dec["text"], font(size, True), width - 2 * margin,
+                  max_lines=5 if mobile else 3)
+    return lines, 8 + len(lines) * line_h + 6 + 4, size, margin, line_h
+
+
+def _draw_decision_banner(d, snap, width, mobile=False):
+    """Steady banner (same on frame 0 and the pulse frame; decisions do
+    not flash). Returns its height so the board below shifts by that."""
+    lines, height, size, margin, line_h = _decision_banner(snap, width, mobile)
+    if not lines:
+        return 0
+    fill = COLORS["needs_human"]
+    d.rectangle([0, 0, width, height - 4], fill=fill)
+    for j, line in enumerate(lines):
+        d.text((margin, 8 + j * line_h), line,
+               font=font(size, True), fill=_ink_on(fill))
+    return height
+
+
 def _snapshot():
     """One consistent board state: stages/counts/errors/stale captured together
     so image, header and alt text can never describe different moments."""
-    stages, counts = resolved_cells()
+    stages, counts = resolved_cells()  # also refreshes LATEST
     return {"title": MAP.get("title", "PIPELINE BOARD"), "stages": stages,
+            "decision": top_decision(),
             "counts": counts, "errors": ERRORS, "stale": bool(STALE),
             "as_of": LAST_TS or None,  # unknown, never fabricated as now
             "doc_only": any(c.get("doc_only") for _, cs in stages for c in cs)}
@@ -386,8 +488,14 @@ def alt_json(snap=None):
             "legend": {s: _clean_text(THEME["glyphs"].get(s, "?"), 8)
                        for s in TRIAGE_ORDER},
             "reading_order": "triage header, then stages top to bottom, cells in order"}
+    if snap.get("decision"):  # absent decision: alt bytes unchanged
+        data["decision"] = snap["decision"]
+        data["reading_order"] = ("decision banner, " + data["reading_order"])
     triage = ", ".join(f"{t['label']} {t['count']}" for t in data["triage"])
-    lines = [str(data["title"]),
+    lines = [str(data["title"])]
+    if snap.get("decision"):
+        lines.append(snap["decision"]["text"])
+    lines += [
              f"Triage: {triage}. Health: {data['health']}. "
              + (f"As of {data['as_of']}." if data["as_of"] else "As of unknown.")
              + (" STALE/ERROR: do not trust as current."
@@ -480,7 +588,9 @@ def layout_mobile(snap=None, width=None):
     Returns (w, h, pos-by-wire)."""
     snap = _snapshot() if snap is None else snap
     w = _check_mobile_width(width)
-    y, pos = _mobile_header(snap, w)["header_h"], {}
+    y = _decision_banner(snap, w, mobile=True)[1] \
+        + _mobile_header(snap, w)["header_h"]
+    pos = {}
     for _, cells in snap["stages"]:
         y += MOBILE_STAGE_H
         for c in cells:
@@ -597,21 +707,23 @@ def render(out_paths, mobile=None, width=None, reduced_motion=None, alt=None):
     header, health = _health(snap)
     ink = _ink_on(header)  # never white-on-yellow: ink follows header luminance
     if mobile:
-        width, height, pos = layout_mobile(snap, width)
+        width, height, pos = layout_mobile(snap, width)  # incl. banner
         header_h = _mobile_header(snap, width)["header_h"]
     else:
         cols = max(len(c) for _, c in stages)
         width = LABEL_W + cols * (CELL_W + GAP) + GAP
-        height = HEADER_H + len(stages) * (CELL_H + GAP) + GAP + 22
+        height = _decision_banner(snap, width)[1] + HEADER_H \
+            + len(stages) * (CELL_H + GAP) + GAP + 22
         header_h = HEADER_H
     frames = []
     for frame in range(1 if reduced else 2):
         img = Image.new("RGB", (width, height), BG)
         d = ImageDraw.Draw(img)
+        top = _draw_decision_banner(d, snap, width, mobile=mobile)
         if mobile:
             hdr = _mobile_header(snap, width)
-            d.rectangle([0, 0, width, header_h - 4], fill=header)
-            y = 8
+            d.rectangle([0, top, width, top + header_h - 4], fill=header)
+            y = 8 + top
             for line in hdr["title_lines"]:
                 d.text((MOBILE_MARGIN, y), line,
                        font=font(MOBILE_FONTS["title"], True), fill=ink)
@@ -623,7 +735,7 @@ def render(out_paths, mobile=None, width=None, reduced_motion=None, alt=None):
                 y += 20
             d.text((MOBILE_MARGIN, y + 4), _stamp(snap, health),
                    font=font(MOBILE_FONTS["stamp"], True), fill=ink)
-            y = header_h
+            y = header_h + top
             cell_w = width - 2 * MOBILE_MARGIN
             for stage, cells in stages:
                 d.text((MOBILE_MARGIN, y + 4),
@@ -640,7 +752,7 @@ def render(out_paths, mobile=None, width=None, reduced_motion=None, alt=None):
             for j, line in enumerate(_pack(d, legend.split(), font(MOBILE_FONTS["legend"], True), cell_w)):
                 d.text((MOBILE_MARGIN, y + 2 + j * 18), line, font=font(MOBILE_FONTS["legend"], True), fill=INK)
         else:
-            d.rectangle([0, 0, width, HEADER_H - 4], fill=header)
+            d.rectangle([0, top, width, top + HEADER_H - 4], fill=header)
             _labs = (("needs_human","NEEDS YOU"),("failed","FAILED"),("blocked","BLOCKED"),
                      ("working","WORKING"),("done","DONE")) if width >= 720 else \
                     (("needs_human","!"),("failed","F"),("blocked","B"),("working","W"),("done","D"))
@@ -653,18 +765,18 @@ def render(out_paths, mobile=None, width=None, reduced_motion=None, alt=None):
                     break
             rollup = _fit(d, rollup, f_roll, width - 20)
             roll_w = d.textlength(rollup, font=f_roll)
-            d.text((width - 10 - roll_w, 8), rollup, font=f_roll, fill=ink)
+            d.text((width - 10 - roll_w, 8 + top), rollup, font=f_roll, fill=ink)
             title = _clean_text(snap["title"])
             f_title = font(17, True)
             for size in (17, 16, 15, 14, 13):
                 f_title = font(size, True)
                 if d.textlength(title, font=f_title) <= width - 30 - roll_w:
                     break
-            d.text((10, 5), _fit(d, title, f_title, width - 30 - roll_w),
+            d.text((10, 5 + top), _fit(d, title, f_title, width - 30 - roll_w),
                    font=f_title, fill=ink)
-            d.text((10, HEADER_H - 15), _stamp(snap, health),
+            d.text((10, top + HEADER_H - 15), _stamp(snap, health),
                    font=font(10, True), fill=ink)
-            y = HEADER_H
+            y = HEADER_H + top
             for stage, cells in stages:
                 d.text((8, y + CELL_H // 2 - 8),
                        _fit(d, _clean_text(stage), font(13, True), LABEL_W - 12),

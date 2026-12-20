@@ -100,7 +100,26 @@ glanceable image:
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-## What's new in v0.5.0 (unreleased)
+## What's new in v1.0 — decisions, not status
+
+Attention is scarce. v1 ranks what needs a human by **cost of delay**,
+not recency: `./decision.sh queue` (explainable score: downstream blast
+radius, deadline urgency, age, value, $/h delay), `critical-path`,
+`stall` (labelled heuristic), `budget` (token/$/time burn + forecast),
+`digest` (exception-only, silent when nothing needs you),
+`auto-unblock` (safe allowlist, dry-run default), `next`
+(done→next auto-assign), `act <id> approve|reject|redirect` (1-tap,
+hash-chained audit receipts, `audit verify`), `what-if` (labelled
+counterfactual). Human GIF gains a plain-word DECIDE FIRST banner.
+Clickable lanes: GIFs can't link, so `hotspots.py` emits HTML image-map
++ SVG overlay + JSON manifest (x,y,w,h,url/session) + QR fallback.
+Format bench ([docs/FORMATS.md](docs/FORMATS.md)): SVG (3.8KB) and
+terminal (735B) Pareto-dominate GIF (47KB) where embeddable; GIF stays
+the chat/email fallback, micro optional. Simulated decision bench:
+54% attention saving vs dashboard/chat — **simulated, human test
+unmeasured** ([docs/DECISION-BENCH.md](docs/DECISION-BENCH.md)).
+
+## What's new in v0.5.0
 
 - **Human-first default.** The GIF a human opens now speaks plain
   words at phone width: ~400 px canvas, a header band that says

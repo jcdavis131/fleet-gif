@@ -58,7 +58,8 @@ class FleetGif < Formula
       "main.rs", "checkin.sh", "cron-checkin.sh", "update.sh", "install.sh",
       "command.py", "command.sh", "micro.py", "codec.py",
       "flowchart.py", "arch_fleet.py", "theme.py", "bench_tokens.py",
-      "bench_stress.py", "sync.py", "watch.sh", "doctor.py", "action.yml",
+      "bench_stress.py", "sync.py", "watch.sh", "doctor.py", "decision.py", "decision.sh", "hotspots.py",
+      "bench_decision.py", "bench_formats.py", "action.yml",
       "micro-dict.json", "SKILL.md", "README.md", "LICENSE", "NOTICE",
       "examples", "docs", "integrations", "rust"
     ]
