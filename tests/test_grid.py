@@ -25,7 +25,8 @@ try:
     lines=[l for l in out.splitlines() if l.startswith("demo/")]
     assert lines[0].split()[1]=="needs_human" and lines[-1].split()[1]=="done", lines
     # first frame alone = whole story: red header + exception cell top-left
-    _im=Image.open(gif); _im.seek(0); _rgb=_im.convert("RGB")
+    with Image.open(gif) as _im:
+        _im.seek(0); _rgb=_im.convert("RGB")
     assert _rgb.getpixel((1,12))==(210,35,35)
     assert _rgb.getpixel((22,28))==(210,35,35), _rgb.getpixel((22,28))  # needs cell fill
     base = os.path.getsize(gif)
@@ -42,15 +43,16 @@ try:
     delta = checkin("lane-1", "working", 1797523100)
     assert 0 < delta < 400, delta
     # same-triage micro-append: frame 0 triage (red, counts) still current
-    _im=Image.open(gif); _im.seek(0)
-    assert _im.convert("RGB").getpixel((1,12))==(210,35,35)
-    im = Image.open(gif)
-    assert im.n_frames == 6, im.n_frames  # 4 full + header+cell
-    for i in range(4, 6):
-        im.seek(i)
-        assert im.disposal_method == 1, (i, im.disposal_method)
-        x0, y0, x1, y1 = im.tile[0][1]
-        assert x1 - x0 <= 170 and y1 - y0 <= 24, im.tile[0][1]
+    with Image.open(gif) as _im:
+        _im.seek(0)
+        assert _im.convert("RGB").getpixel((1,12))==(210,35,35)
+    with Image.open(gif) as im:
+        assert im.n_frames == 6, im.n_frames  # 4 full + header+cell
+        for i in range(4, 6):
+            im.seek(i)
+            assert im.disposal_method == 1, (i, im.disposal_method)
+            x0, y0, x1, y1 = im.tile[0][1]
+            assert x1 - x0 <= 170 and y1 - y0 <= 24, im.tile[0][1]
     # urgency move (needs_human -> done) re-sorts: compaction, never wrong-cell paint
     open(jl, "a").write(json.dumps(
         {"agent": "demo", "lane": "lane-4", "status": "done",
@@ -58,8 +60,9 @@ try:
     o = subprocess.run([binp, "append", jl, gif, "demo", "lane-4", "1797523160"],
                        check=True, capture_output=True, text=True)
     assert "triage=!1" in o.stdout, o.stdout
-    im = Image.open(gif); assert im.n_frames == 4, im.n_frames  # compacted
-    im.seek(0); rgb = im.convert("RGB")
+    with Image.open(gif) as im:
+        assert im.n_frames == 4, im.n_frames  # compacted
+        im.seek(0); rgb = im.convert("RGB")
     assert rgb.getpixel((22, 34)) == (210, 35, 35)  # remaining needs still top-left
     # stall: working silent >900s amber header, >3600s magenta S cell
     sjl, sgif = os.path.join(d, "s.jsonl"), os.path.join(d, "s.gif")
@@ -94,8 +97,9 @@ try:
     # stays micro with frame 0 still accurate.
     T=1797523038
     def head0(g):
-        im=Image.open(g); im.seek(0)
-        return im.n_frames, im.convert("RGB").getpixel((1,12))
+        with Image.open(g) as im:
+            im.seek(0)
+            return im.n_frames, im.convert("RGB").getpixel((1,12))
     def app(lane,status,ts):
         open(sjl,"a").write(json.dumps(
             {"agent":"demo","lane":lane,"status":status,
