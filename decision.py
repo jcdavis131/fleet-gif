@@ -40,6 +40,14 @@ to re-act through act, which binds it. Silence is never consent:
 expired proposals leave the queue and are never auto-approved.
 Estimates are labelled estimates, never dressed as measurements;
 absent budget/cost data reports unknown, not zero.
+
+Ranking anti-gaming (panel K4): rank inputs and cost-of-delay are
+self-reported, so rank inputs are capped to [0, 1], cost-of-delay is
+capped at COD_CAP_PER_HOUR and labelled self-reported, and a proposal
+without checkable evidence or a near-term expiry is demoted below
+every evidenced, expiring proposal (still visible, never hidden).
+Duplicate proposals (same question/scope/options under new ids) are
+deduped to one queue slot; copies never boost the score.
 """
 import argparse, hashlib, json, math, os, re, sys, time
 try:
@@ -105,6 +113,15 @@ _GATE_RE = re.compile(
     r")(?:s|es|ed|ing)?\b")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# Anti-gaming caps for self-reported ranking claims (panel K4). The
+# reported value is kept on the queue item; only the capped value
+# ranks, displays, and feeds what-if arithmetic.
+COD_CAP_PER_HOUR = 1000.0
+RANK_INPUT_CAP = 1.0
+SCORE_CAP = 125.0  # 100 rank + 25 cost-of-delay bonus, hard ceiling
+DEMOTION_FACTOR = 0.25
+MAX_EXPIRY_HORIZON_SECONDS = 30 * 86400  # farther out = no real expiry
+MAX_WAIT_HOURS = 8760.0  # what-if horizon cap (1 year)
 
 
 class DecisionError(Exception):
@@ -477,7 +494,76 @@ def _num(row, *fields):
 
 
 def _clamp01(v):
-    return max(0.0, min(1.0, v))
+    return max(0.0, min(RANK_INPUT_CAP, v))
+
+
+def _nonneg_num(row, *fields):
+    """First finite, non-negative numeric field, else None. Negative,
+    NaN, and infinite claims are absent data, never offsets (K8)."""
+    for f in fields:
+        v = row.get(f) if isinstance(row, dict) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                and math.isfinite(v) and v >= 0:
+            return float(v)
+    return None
+
+
+def _finite_or_none(v):
+    return v if v is not None and math.isfinite(v) else None
+
+
+def _coerce_now(now):
+    if now is None:
+        return int(time.time())
+    if isinstance(now, bool) or not isinstance(now, (int, float)) \
+            or not math.isfinite(now):
+        raise DecisionError(f"now must be finite epoch seconds, got {now!r}")
+    return int(now)
+
+
+def _check_limit(limit):
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise DecisionError(f"limit must be a non-negative integer, "
+                            f"got {limit!r}")
+    return limit
+
+
+def _evidence_list(p):
+    """Normalized evidence: non-empty strings only, deduped, capped.
+    Anything else (missing, a bare string, empty entries) is no
+    evidence for ranking purposes."""
+    raw = p.get("evidence") if isinstance(p, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for e in raw:
+        if isinstance(e, str) and e.strip() and e.strip() not in out:
+            out.append(e.strip()[:500])
+        if len(out) >= 10:
+            break
+    return out
+
+
+def _demotion_reasons(p, now):
+    """Why a proposal ranks below evidenced, expiring proposals.
+    Empty list = full ranking tier. Demotion never hides the item:
+    a gate without evidence still surfaces, just not first (K4)."""
+    reasons = []
+    if not _evidence_list(p):
+        reasons.append("missing evidence")
+    expires = _num(p, "expires_ts")
+    if expires is None:
+        reasons.append("missing expires_ts")
+    elif expires <= now:
+        reasons.append("expired")
+    elif expires > now + MAX_EXPIRY_HORIZON_SECONDS:
+        reasons.append("expires_ts more than 30d out (no real expiry)")
+    ts = _num(p, "ts")
+    if ts is not None and ts > now + 300:
+        reasons.append("future-dated proposal")
+    return reasons
 
 
 def _ts(row, default=0):
@@ -575,29 +661,56 @@ def downstream_counts(lanes):
     return counts
 
 
-def cost_of_delay(row, downstream=0):
-    """(usd_per_hour, source). Explicit field wins; else a labelled
-    estimate from blocked downstream lanes; else unknown -> 0/unknown."""
-    v = _num(row, "cost_of_delay_per_hour", "cod_per_hour",
-             "delay_cost_per_hour", "cost_of_delay")
+def _cod_detail(row, downstream=0):
+    """(capped_usd_per_hour, source, reported_or_None, was_capped).
+
+    An explicit cost-of-delay is a self-reported claim, not a
+    measurement: it is labelled as such and capped at
+    COD_CAP_PER_HOUR so an inflated figure cannot buy the queue
+    (panel K4). Negative/NaN/infinite claims are ignored, falling
+    through to the labelled downstream estimate or unknown."""
+    v = _nonneg_num(row, "cost_of_delay_per_hour", "cod_per_hour",
+                    "delay_cost_per_hour", "cost_of_delay")
     if v is None and isinstance(row.get("rank"), dict):
-        v = _num(row["rank"], "cost_of_delay_per_hour", "cod_per_hour")
+        v = _nonneg_num(row["rank"], "cost_of_delay_per_hour",
+                        "cod_per_hour")
     if v is not None:
-        return max(0.0, v), "explicit"
+        capped = v > COD_CAP_PER_HOUR
+        source = "self-reported" + (
+            f" (capped at ${COD_CAP_PER_HOUR:,.0f}/h)" if capped else "")
+        return min(v, COD_CAP_PER_HOUR), source, v, capped
+    downstream = downstream if isinstance(downstream, (int, float)) \
+        and not isinstance(downstream, bool) \
+        and math.isfinite(downstream) and downstream > 0 else 0
     if downstream:
-        return 10.0 * downstream, "estimated: $10/h per downstream lane"
-    return 0.0, "unknown (no cost field, no downstream lanes)"
+        reported = 10.0 * downstream
+        capped = reported > COD_CAP_PER_HOUR
+        source = "estimated: $10/h per downstream lane" + (
+            f" (capped at ${COD_CAP_PER_HOUR:,.0f}/h)" if capped else "")
+        return min(reported, COD_CAP_PER_HOUR), source, reported, capped
+    return 0.0, "unknown (no cost field, no downstream lanes)", None, False
+
+
+def cost_of_delay(row, downstream=0):
+    """(capped usd_per_hour, source); see _cod_detail."""
+    cod, source, _reported, _capped = _cod_detail(row, downstream)
+    return cod, source
 
 
 # ---------------------------------------------------------------- queue
 def _rank_inputs(p, now, lanes, down):
+    """Effective rank inputs. Claimed inputs are self-reported and
+    hard-capped to [0, RANK_INPUT_CAP] whatever the proposer wrote
+    (99, -5, and 1e9 all land inside the cap; panel K4)."""
     rank = p.get("rank") if isinstance(p.get("rank"), dict) else {}
     blocked = sum(1 for r in lanes.values()
                   if r.get("status") in ("blocked", "needs_human", "failed"))
     key = p.get("lane_key") or (
         f"{p['agent']}/{p['lane']}" if p.get("agent") and p.get("lane")
         else None)
-    unblocks = _num(p, "unblocks") or (down.get(key, 0) if key else 0)
+    unblocks = _nonneg_num(p, "unblocks")
+    if unblocks is None:
+        unblocks = down.get(key, 0) if key else 0
     blast = _num(rank, "blast")
     if blast is None:
         blast = _clamp01(unblocks / blocked) if blocked else 0.0
@@ -626,11 +739,17 @@ def queue(events, checkins=(), now=None, limit=None):
     hides). Unknown class/event and invalid/forged-looking terminal
     rows fail toward the human. needs_human lanes with no proposal are
     surfaced as gate items so nothing waits invisibly (back-compat
-    migration path). Score = DECISIONS.md rank score + capped
-    cost-of-delay bonus. Items carry proposal/scope/question hashes so
-    the human surface can pass them back to act as expected hashes.
+    migration path). Score = DECISIONS.md rank score (self-reported
+    inputs capped to [0, 1]) + capped cost-of-delay bonus, hard
+    ceiling SCORE_CAP. A proposal without evidence or a near-term
+    expiry is demoted below every evidenced, expiring proposal and
+    its score is scaled by DEMOTION_FACTOR; duplicate proposals
+    (same question/scope/options, new ids) collapse to one slot.
+    Items carry proposal/scope/question hashes so the human surface
+    can pass them back to act as expected hashes.
     """
-    now = int(time.time()) if now is None else int(now)
+    now = _coerce_now(now)
+    limit = _check_limit(limit)
     lanes = latest_lanes(checkins)
     down = downstream_counts(lanes)
     state = decision_state(events)
@@ -683,11 +802,56 @@ def queue(events, checkins=(), now=None, limit=None):
                     p[f] = r[f]
             items.append(_queue_item(f"checkin:{k}", p, "gate", now,
                                      lanes, down, synthesized=True))
-    items.sort(key=lambda x: (-x["score"], x["expires_ts"] or 2**62,
-                              x["ts"], x["id"]))
+    items = _dedupe_queue(items)
+    items.sort(key=lambda x: (x["ranking_demoted"], -x["score"],
+                              x["expires_ts"] or 2**62, x["ts"], x["id"]))
     for i, it in enumerate(items, 1):
         it["rank_position"] = i
-    return items[:limit] if limit else items
+    return items[:limit] if limit is not None else items
+
+
+def _norm_text(v):
+    return re.sub(r"[\W_]+", " ", v.casefold()).strip() \
+        if isinstance(v, str) else ""
+
+
+def _dedupe_queue(items):
+    """Collapse spam copies: same normalized question + scope +
+    option keys under different ids is one decision, one slot.
+    The representative is the least-demoted, then gate-class, then
+    earliest copy; copies are named on it and never boost its
+    score. Distinct scope or options stay distinct decisions."""
+    groups, order = {}, []
+    for it in items:
+        opts = tuple(sorted(
+            (_norm_text(o.get("key")), _norm_text(o.get("label")),
+             _norm_text(o.get("consequence")))
+            for o in it["options"] if isinstance(o, dict))) \
+            if isinstance(it["options"], list) else ()
+        key = (_norm_text(it["question"]), _norm_text(it["scope"]), opts)
+        if not key[0]:
+            key = ("", it["id"], ())  # blank questions never merge
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(it)
+    out = []
+    for key in order:
+        group = groups[key]
+        group.sort(key=lambda x: (x["ranking_demoted"],
+                                  {"gate": 0, "choice": 1}.get(
+                                      x["class"], 2),
+                                  x["ts"], x["id"]))
+        rep, dupes = group[0], group[1:]
+        rep["duplicate_count"] = len(dupes)
+        rep["duplicate_ids"] = [d["id"] for d in dupes[:20]]
+        if dupes:
+            rep["explain"] += (
+                f"; {len(dupes)} duplicate proposal(s) deduped "
+                f"(same question/scope/options): "
+                + ", ".join(rep["duplicate_ids"]))
+        out.append(rep)
+    return out
 
 
 def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
@@ -697,24 +861,49 @@ def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
                   + 0.20 * inputs["age"] + 0.20 * inputs["value"])
     key = f"{p['agent']}/{p['lane']}" if p.get("agent") and p.get("lane") \
         else None
-    cod, cod_src = cost_of_delay(p, down.get(key, 0) if key else 0)
+    cod, cod_src, cod_reported, cod_capped = _cod_detail(
+        p, down.get(key, 0) if key else 0)
     bonus = 25 * cod / (cod + 50) if cod else 0.0
+    demotion = _demotion_reasons(p, now)
+    score = min(base + bonus, SCORE_CAP)
+    if demotion:
+        score *= DEMOTION_FACTOR
     wait_h = max(0.0, (now - _ts(p, now)) / 3600)
-    explain = (f"score {base + bonus:.1f} = rank {base:.1f} "
+    explain = (f"score {score:.1f} = rank {base:.1f} "
                f"(blast {inputs['blast']:.2f} urgency {inputs['urgency']:.2f} "
-               f"age {inputs['age']:.2f} value {inputs['value']:.2f}) "
+               f"age {inputs['age']:.2f} value {inputs['value']:.2f}; "
+               f"self-reported, capped) "
                f"+ cost-of-delay bonus {bonus:.1f}; "
                f"delay costs ${cod:,.2f}/h ({cod_src}); "
                f"waiting {wait_h:.1f}h ~= ${cod * wait_h:,.2f} so far"
+               + (f"; DEMOTED below evidenced/expiring items "
+                  f"(score x{DEMOTION_FACTOR}): {'; '.join(demotion)}"
+                  if demotion else "")
                + ("; synthesized from needs_human check-in" if synthesized
                   else "") + note)
-    return {"id": did, "class": cls, "question": p.get("question", ""),
-            "options": p.get("options") or [], "scope": p.get("scope", ""),
-            "evidence": p.get("evidence") or [],
-            "expires_ts": int(_num(p, "expires_ts"))
-            if _num(p, "expires_ts") else None,
-            "ts": _ts(p, now), "score": round(base + bonus, 2),
-            "rank": inputs, "cost_of_delay_per_hour": cod,
+    expires = _num(p, "expires_ts")
+    return {"id": did, "class": cls,
+            "question": p.get("question") if isinstance(
+                p.get("question"), str) else "",
+            "options": p.get("options") if isinstance(
+                p.get("options"), list) else [],
+            "scope": p.get("scope") if isinstance(p.get("scope"), str)
+            else "",
+            "evidence": _evidence_list(p),
+            "expires_ts": int(expires) if expires and expires > 0 else None,
+            "ts": _ts(p, now), "score": round(score, 2),
+            "rank": inputs,
+            "rank_source": "self-reported (capped to [0, 1])",
+            "ranking_demoted": bool(demotion),
+            "demotion_reasons": demotion,
+            "duplicate_count": 0, "duplicate_ids": [],
+            "agent": p.get("agent") if isinstance(p.get("agent"), str)
+            else None,
+            "lane": p.get("lane") if isinstance(p.get("lane"), str)
+            else None,
+            "cost_of_delay_per_hour": cod,
+            "cost_of_delay_reported_per_hour": cod_reported,
+            "cost_of_delay_capped": cod_capped,
             "cost_of_delay_source": cod_src,
             "waiting_hours": round(wait_h, 3),
             "delay_cost_so_far": round(cod * wait_h, 2),
@@ -809,55 +998,75 @@ def stall_risk(checkins, now=None):
 
 
 # ---------------------------------------------------------------- budget
+def _safe_total(values):
+    """Sum, or None if the total overflows to non-finite: an
+    unrepresentable total is unknown, never inf/NaN in output (K8)."""
+    if not values:
+        return None
+    try:
+        return _finite_or_none(math.fsum(values))
+    except OverflowError:
+        return None
+
+
 def budget(checkins, now=None):
     """Token/$/time burn from optional cumulative per-lane fields (latest
     row per lane, so history never double-counts). Absent data -> unknown
-    (None), never zero dressed as fact."""
-    now = int(time.time()) if now is None else int(now)
+    (None), never zero dressed as fact. Negative, NaN, and infinite
+    spent/budget claims are ignored as absent -- they never offset
+    real lanes or fabricate a percentage (panel K8). A lane reporting
+    both flat and nested forms counts once (flat wins)."""
+    now = _coerce_now(now)
     lanes = latest_lanes(checkins)
     dims = {"tokens": (("spent_tokens", "tokens_used", "tokens"),
                        ("budget_tokens",)),
              "usd": (("spent_usd", "cost_usd", "usd_spent"), ("budget_usd",)),
              "seconds": (("elapsed_seconds", "spent_seconds", "time_seconds"),
                          ("budget_seconds",))}
-    first = min((_ts(r) for r in checkins if _ts(r)), default=None)
-    window_h = max((now - first) / 3600, 1 / 60) if first else None
+    stamps = [t for r in checkins if 0 < (t := _ts(r)) <= now]
+    first = min(stamps, default=None)
+    window_h = max((now - first) / 3600, 1 / 60) \
+        if first is not None and first < now else None
     out = {}
     for dim, (spent_f, budget_f) in dims.items():
-        spent = [v for r in lanes.values()
-                 if (v := _num(r, *spent_f)) is not None]
-        caps = [v for r in lanes.values()
-                if (v := _num(r, *budget_f)) is not None]
-        s = sum(spent) if spent else None
-        cap = sum(caps) if caps else None
-        # nested budget:{tokens,usd,seconds} / spent:{...} also accepted
+        spent, caps = [], []
         for r in lanes.values():
-            for nest, acc in (("spent", "s"), ("budget", "cap")):
-                if isinstance(r.get(nest), dict):
-                    v = _num(r[nest], dim)
-                    if v is not None:
-                        if acc == "s":
-                            s = (s or 0) + v
-                        else:
-                            cap = (cap or 0) + v
-        burn = s / window_h if s is not None and window_h else None
+            s = _nonneg_num(r, *spent_f)
+            if s is None and isinstance(r.get("spent"), dict):
+                s = _nonneg_num(r["spent"], dim)
+            if s is not None:
+                spent.append(s)
+            cap = _nonneg_num(r, *budget_f)
+            if cap is None and isinstance(r.get("budget"), dict):
+                cap = _nonneg_num(r["budget"], dim)
+            if cap is not None:
+                caps.append(cap)
+        s, cap = _safe_total(spent), _safe_total(caps)
+        burn = _finite_or_none(s / window_h) \
+            if s is not None and window_h else None
+        pct = _finite_or_none(100 * s / cap) \
+            if s is not None and cap else None
+        hours = _finite_or_none((cap - s) / burn) \
+            if burn and cap is not None and s is not None and cap > s \
+            else None
         out[dim] = {
             "spent": s, "budget": cap,
-            "remaining": (cap - s) if s is not None and cap is not None
-                         else None,
-            "pct_used": round(100 * s / cap, 1)
-                        if s is not None and cap else None,
+            "remaining": _finite_or_none(cap - s)
+                         if s is not None and cap is not None else None,
+            "pct_used": round(pct, 1) if pct is not None else None,
             "burn_per_hour": round(burn, 4) if burn is not None else None,
-            "hours_to_exhaust": round((cap - s) / burn, 2)
-                if burn and cap is not None and s is not None and cap > s
-                else (0.0 if cap is not None and s is not None and s >= cap
+            "hours_to_exhaust": round(hours, 2) if hours is not None
+                else (0.0 if cap is not None and s is not None
+                      and ((cap > 0 and s >= cap) or (cap == 0 and s > 0))
                       else None),
             "status": "unknown" if s is None or cap is None else
-                      "over" if s >= cap else
-                      "warn" if s >= 0.8 * cap else "ok",
+                      "over" if (cap == 0 and s > 0)
+                      or (cap > 0 and s >= cap) else
+                      "warn" if cap > 0 and s >= 0.8 * cap else "ok",
             "lanes_reporting": len(spent)}
     out["window_hours"] = round(window_h, 3) if window_h else None
-    out["label"] = "cumulative latest-per-lane; absent fields = unknown"
+    out["label"] = ("cumulative latest-per-lane; absent/invalid fields "
+                    "= unknown")
     return out
 
 
@@ -865,13 +1074,21 @@ def budget(checkins, now=None):
 def digest(events, checkins=(), now=None, limit=5):
     """Exception-only digest. No exceptions -> '' (silence). Progress,
     completions and auto-unblocks never interrupt."""
-    now = int(time.time()) if now is None else int(now)
+    now = _coerce_now(now)
+    limit = _check_limit(limit)
+    if limit is None:
+        limit = 5
     lanes = latest_lanes(checkins)
     lines = []
-    for it in queue(events, checkins, now)[:limit]:
+    items = queue(events, checkins, now)
+    for it in items[:limit]:
+        label = it["cost_of_delay_source"]
         lines.append(f"DECIDE [{it['class']}] {it['id']}: {it['question']} "
-                     f"(${it['cost_of_delay_per_hour']:,.2f}/h delay)")
-    extra = len(queue(events, checkins, now)) - limit
+                     f"(${it['cost_of_delay_per_hour']:,.2f}/h delay, "
+                     f"{label})"
+                     + (f" [demoted: {'; '.join(it['demotion_reasons'])}]"
+                        if it["ranking_demoted"] else ""))
+    extra = len(items) - limit
     if extra > 0:
         lines.append(f"+{extra} more decisions")
     for k, r in sorted(lanes.items()):
@@ -887,35 +1104,56 @@ def digest(events, checkins=(), now=None, limit=5):
     b = budget(checkins, now)
     for dim in ("tokens", "usd", "seconds"):
         if b[dim]["status"] in ("over", "warn"):
+            pct = b[dim]["pct_used"]
             lines.append(f"BUDGET {dim} {b[dim]['status']}: "
-                         f"{b[dim]['spent']}/{b[dim]['budget']} "
-                         f"({b[dim]['pct_used']}%)")
+                         f"{b[dim]['spent']}/{b[dim]['budget']}"
+                         + (f" ({pct}%)" if pct is not None else ""))
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- what-if
 def what_if(events, checkins, did, choice=None, wait_hours=24, now=None):
     """Labelled read-only estimate. Runs on the log snapshot, executes
-    nothing, expires with the proposal."""
-    now = int(time.time()) if now is None else int(now)
+    nothing, expires with the proposal. wait_hours must be finite,
+    non-negative, and within MAX_WAIT_HOURS: NaN/infinite/negative
+    horizons are refused, never multiplied into a NaN estimate that
+    would poison JSON output (panel K8)."""
+    now = _coerce_now(now)
+    if isinstance(wait_hours, bool) \
+            or not isinstance(wait_hours, (int, float)) \
+            or not math.isfinite(wait_hours) \
+            or not 0 <= wait_hours <= MAX_WAIT_HOURS:
+        raise DecisionError(
+            f"wait_hours must be finite and within "
+            f"[0, {MAX_WAIT_HOURS:g}], got {wait_hours!r}", 2)
     items = {i["id"]: i for i in queue(events, checkins, now)}
     it = items.get(did)
     if it is None:
         raise DecisionError(f"no pending decision {did!r}", 4)
-    opt = next((o for o in it["options"] if o.get("key") == choice), None) \
-        if choice else next((o for o in it["options"] if o.get("default")),
+    options = [o for o in it["options"] if isinstance(o, dict)]
+    opt = next((o for o in options if o.get("key") == choice), None) \
+        if choice else next((o for o in options if o.get("default")),
                             None)
     if choice and opt is None:
         raise DecisionError(f"unknown option {choice!r} for {did}", 2)
     cod = it["cost_of_delay_per_hour"]
+    delay = _finite_or_none(cod * wait_hours)
+    if delay is None:  # unreachable under the caps; fail honest anyway
+        raise DecisionError("delay estimate is not finite", 2)
     return {"id": did, "label": "ESTIMATE (not a measurement)",
             "choice": opt.get("key") if opt else None,
             "consequence": opt.get("consequence") if opt else None,
             "horizon_hours": wait_hours,
             "inputs": {"cost_of_delay_per_hour": cod,
+                       "cost_of_delay_reported_per_hour":
+                           it["cost_of_delay_reported_per_hour"],
+                       "cost_of_delay_capped":
+                           it["cost_of_delay_capped"],
                        "source": it["cost_of_delay_source"],
-                       "rank": it["rank"]},
-            "delay_cost_if_wait": round(cod * wait_hours, 2),
+                       "rank": it["rank"],
+                       "ranking_demoted": it["ranking_demoted"],
+                       "demotion_reasons": it["demotion_reasons"]},
+            "delay_cost_if_wait": round(delay, 2),
             "expires_ts": it["expires_ts"],
             "note": "read-only; cannot execute, reserve, send, or spend"}
 

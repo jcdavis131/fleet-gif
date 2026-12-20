@@ -74,6 +74,7 @@ class _Areas(HTMLParser):
 
 
 def main():
+    os.environ.pop("FLEET_HEADER_SHOW", None)  # hermetic: section 11 sets it
     # 1. Layout parity with the shipped demo GIF (same check-ins):
     #    manifest image size must equal the GIF's logical screen size.
     cells, errors = hs.load_checkins(
@@ -337,6 +338,69 @@ def main():
              "--qr", "session:gate-1", "--qr-format", "text"],
             capture_output=True, text=True)
         assert out.returncode == 0 and "█" in out.stdout
+
+    # 11. K6: header_show flag/env parity + U+2028 must not split rows.
+    # API: env resolves when header_show=None; explicit value beats env;
+    # bad env is loud, never a silent 72px misalignment.
+    os.environ["FLEET_HEADER_SHOW"] = "0"
+    try:
+        m = manifest([cell(url="https://example.com")])
+        assert m["rows"][0]["y"] == 8
+        assert m["geometry"]["header_show"] is False
+        assert m["geometry"]["header_h"] == 0
+        m = manifest([cell(url="https://example.com")], header_show=True)
+        assert m["rows"][0]["y"] == 80
+        assert m["geometry"]["header_show"] is True
+        os.environ["FLEET_HEADER_SHOW"] = "banana"
+        try:
+            manifest([cell()])
+            raise AssertionError("bad FLEET_HEADER_SHOW accepted")
+        except ValueError:
+            pass
+    finally:
+        os.environ.pop("FLEET_HEADER_SHOW", None)
+    assert hs.resolve_header_show(None, {}) is True
+    assert hs.resolve_header_show(None, {"FLEET_HEADER_SHOW": "off"}) is False
+    assert hs.resolve_header_show(False, {"FLEET_HEADER_SHOW": "1"}) is False
+    with tempfile.TemporaryDirectory() as td:
+        jl = os.path.join(td, "checkins.jsonl")
+        # Literal U+2028/U+2029 inside JSON strings: one row each,
+        # not torn into error rows the way splitlines() would.
+        rows = [{"agent": "a", "lane": "x", "status": "working",
+                 "note": "before\u2028after", "ts": NOW,
+                 "url": "https://example.com/x"},
+                {"agent": "a", "lane": "y", "status": "blocked",
+                 "note": "before\u2029after", "ts": NOW}]
+        with open(jl, "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        cells, errors = hs.load_checkins(jl)
+        assert errors == 0 and len(cells) == 2, (cells, errors)
+        assert cells[0]["note"] == "before\u2028after"
+        # CLI: env hides, flag beats env both ways, bad env exits 2
+        def cli(*args, **env):
+            e = {k: v for k, v in os.environ.items()
+                 if k != "FLEET_HEADER_SHOW"}
+            e.update(env)
+            return subprocess.run(
+                [sys.executable, os.path.join(ROOT, "hotspots.py"), jl,
+                 "--now", str(NOW), "--stdout", "json", *args],
+                capture_output=True, text=True, env=e)
+        out = cli(FLEET_HEADER_SHOW="0")
+        doc = json.loads(out.stdout)
+        assert out.returncode == 0 and doc["rows"][0]["y"] == 8, out
+        assert doc["geometry"]["header_show"] is False
+        out = cli("--header-show", FLEET_HEADER_SHOW="0")
+        assert json.loads(out.stdout)["rows"][0]["y"] == 80
+        out = cli("--no-header-show", FLEET_HEADER_SHOW="1")
+        assert json.loads(out.stdout)["rows"][0]["y"] == 8
+        out = cli("--hide-header")
+        assert json.loads(out.stdout)["rows"][0]["y"] == 8
+        out = cli(FLEET_HEADER_SHOW="banana")
+        assert out.returncode == 2 and "FLEET_HEADER_SHOW" in out.stderr, out
+    # U+2028 in a URL is a separator smuggle, rejected like whitespace
+    href, why = hs.validate_url("https://example.com/a\u2028b")
+    assert href is None and why
 
     print("test_hotspots PASS")
 

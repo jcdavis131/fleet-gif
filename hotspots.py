@@ -35,6 +35,11 @@ Usage:
         # writes fleet.hotspots.json / .html / .svg next to the GIF
     python3 hotspots.py checkins.jsonl --stdout json|html|svg
     python3 hotspots.py --qr https://example.com [--qr-format svg|text]
+
+Header parity: if the GIF theme hides the header band, pass
+--no-header-show (or FLEET_HEADER_SHOW=0) so hotspot rectangles do
+not shift by the header height; --header-show / FLEET_HEADER_SHOW=1
+forces it back on. Explicit flag beats env beats default (shown).
 """
 import argparse
 import html
@@ -97,7 +102,11 @@ def validate_url(url):
     # Browsers strip tabs/newlines and treat backslashes as slashes in
     # special schemes; both are scheme-smuggling vectors. Reject outright
     # instead of trying to sanitize into a different URL than authored.
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
+    # isspace() also catches U+2028/U+2029/U+00A0 line/paragraph
+    # separators, which some parsers treat as line breaks (K6).
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace()
+           or c in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068"
+                   "\u2069\ufeff" for c in url):
         return None, "url contains whitespace/control characters"
     if "\\" in url:
         return None, "url contains backslash"
@@ -292,7 +301,11 @@ def load_checkins(path):
     (no-data row, errors=2: unreadable + empty)."""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            return parse_checkins(fh.read().splitlines())
+            # Split on \n only, like main.rs lines(): Python's
+            # splitlines() also breaks on U+2028/U+2029 (and \v/\f/
+            # \x1c...), tearing a JSON string that legitimately
+            # contains a line separator into two bad rows (K6).
+            return parse_checkins(fh.read().split("\n"))
     except OSError:
         cells, errors = parse_checkins([])
         return cells, errors + 1
@@ -452,13 +465,34 @@ def human_rows(cells, now, width):
     return out
 
 
+def resolve_header_show(header_show=None, environ=None):
+    """Header-band parity resolution (panel K6): explicit value beats
+    $FLEET_HEADER_SHOW beats the default (shown). An unparsable env
+    value is an operator error, raised loudly instead of silently
+    misaligning every rectangle by the header height."""
+    if header_show is not None:
+        return bool(header_show)
+    env = os.environ if environ is None else environ
+    v = env.get("FLEET_HEADER_SHOW")
+    if v is None:
+        return True
+    if v.strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    if v.strip().lower() in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError("FLEET_HEADER_SHOW=%r not a boolean (1/0)" % v)
+
+
 def build_manifest(cells, now=None, errors=0, image_src="fleet.gif",
-                   header_show=True):
+                   header_show=None):
     """Hotspot manifest dict for already-parsed cells (see parse_checkins).
 
     ``now`` must match the GIF render's timestamp for stale-band parity;
     defaults to wall clock. Coordinates are GIF pixels, origin top-left.
+    ``header_show=None`` resolves $FLEET_HEADER_SHOW (default shown);
+    pass False when the GIF theme hides the header band.
     """
+    header_show = resolve_header_show(header_show)
     now = int(time.time()) if now is None else int(now)
     lines = header_lines(cells, now, errors)
     width = max(HUMAN_W, 24 + _text_w(lines[0], 3),
@@ -516,7 +550,8 @@ def build_manifest(cells, now=None, errors=0, image_src="fleet.gif",
         "now": now, "errors": errors,
         "header_lines": list(lines),
         "counts": _counts(cells, now),
-        "geometry": {**GEOMETRY, "header_h": header_h,
+        "geometry": {**GEOMETRY, "header_show": header_show,
+                     "header_h": header_h,
                      "rows_top": rows_top, "legend_y": legend_y},
         "rows": out_rows,
         "hotspots": hotspots,
@@ -525,7 +560,7 @@ def build_manifest(cells, now=None, errors=0, image_src="fleet.gif",
 
 
 def manifest_for_file(checkins_path, now=None, image_src="fleet.gif",
-                      header_show=True):
+                      header_show=None):
     cells, errors = load_checkins(checkins_path)
     return build_manifest(cells, now=now, errors=errors,
                           image_src=image_src, header_show=header_show)
@@ -993,6 +1028,15 @@ def main(argv=None):
                     help="print one companion instead of writing files")
     ap.add_argument("--no-qr", action="store_true",
                     help="omit QR fallback codes from the HTML page")
+    ap.add_argument("--header-show", "--show-header",
+                    action=argparse.BooleanOptionalAction, default=None,
+                    help="GIF header band is shown (default) or hidden "
+                         "(--no-header-show); must match the GIF theme "
+                         "or rectangles shift by the header height. "
+                         "Beats $FLEET_HEADER_SHOW")
+    ap.add_argument("--hide-header", dest="header_show",
+                    action="store_false", default=argparse.SUPPRESS,
+                    help="alias for --no-header-show")
     ap.add_argument("--qr", metavar="TEXT",
                     help="print a QR code for TEXT and exit")
     ap.add_argument("--qr-format", choices=("svg", "text"), default="svg")
@@ -1008,9 +1052,14 @@ def main(argv=None):
         return 0
     if not args.checkins:
         ap.error("checkins path required (or --qr TEXT)")
+    try:
+        header_show = resolve_header_show(args.header_show)
+    except ValueError as e:
+        ap.error(str(e))
 
     manifest = manifest_for_file(args.checkins, now=args.now,
-                                 image_src=os.path.basename(args.gif))
+                                 image_src=os.path.basename(args.gif),
+                                 header_show=header_show)
     rendered = {
         "json": json.dumps(manifest, indent=2) + "\n",
         "html": render_html(manifest, include_qr=not args.no_qr),

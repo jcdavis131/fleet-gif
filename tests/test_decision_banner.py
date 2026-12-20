@@ -3,7 +3,7 @@
 
 A latest check-in carrying "decision" (question) and/or "cod" (cost of
 delay, $/hr) renders a steady top banner on frame 0:
-"DECIDE FIRST: lane — question ($50/hr)", desktop and mobile alike.
+"DECIDE FIRST: lane — question ($50/hr self-reported)", desktop and mobile alike.
 Counterexamples: no fields (byte-identical board + alt), empty/garbage
 fields, a done lane's stale decision, a decision superseded by a newer
 check-in, newline/markup injection, an over-long question at 280px.
@@ -20,7 +20,7 @@ import arch_fleet as af
 
 NOW = int(time.time()) - 60
 RED = af.COLORS["needs_human"]
-TEXT = "DECIDE FIRST: publish — Ship under MIT or Apache? ($50/hr)"
+TEXT = "DECIDE FIRST: publish — Ship under MIT or Apache? ($50/hr self-reported)"
 
 
 def base_rows():
@@ -47,13 +47,13 @@ def unit_checks():
     assert top["text"] == TEXT and top["cod"] == 50, top  # costliest wins
     # string cod, dict decision, cod-only note fallback, decision-only
     r = {"lane": "a", "status": "blocked", "ts": NOW, "seq": 1,
-         "decision": {"question": "Pay the invoice?", "cod": "$1,250/hr"}}
+         "decision": {"question": "Pay the invoice?", "cod": "$250/hr"}}
     assert af.top_decision([r])["text"] == \
-        "DECIDE FIRST: a — Pay the invoice? ($1,250/hr)"
+        "DECIDE FIRST: a — Pay the invoice? ($250/hr self-reported)"
     r = {"lane": "a", "status": "needs_human", "ts": NOW, "seq": 1,
          "note": "Pick a launch date?", "cod": 12.5}
     assert af.top_decision([r])["text"] == \
-        "DECIDE FIRST: a — Pick a launch date? ($12.50/hr)"
+        "DECIDE FIRST: a — Pick a launch date? ($12.50/hr self-reported)"
     r = {"lane": "a", "status": "working", "ts": NOW, "seq": 1,
          "decision": "Keep the old name?"}
     assert af.top_decision([r])["text"] == \
@@ -89,6 +89,42 @@ def unit_checks():
     text = af.top_decision([r])["text"]
     assert "\n" not in text and "<" not in text and ">" not in text, text
     assert text.count("DECIDE FIRST:") == 2  # words survive, line does not
+    # K4: cod capped + labelled self-reported; reported value kept
+    r = {"lane": "a", "status": "blocked", "ts": NOW, "seq": 1,
+         "decision": "Go?", "cod": 10**9}
+    top = af.top_decision([r], now=NOW + 60)
+    assert top["cod"] == af.COD_CAP_PER_HOUR == 1000, top
+    assert top["cod_reported"] == 10**9 and top["cod_capped"]
+    assert top["cod_source"] == "self-reported"
+    assert top["text"] == \
+        "DECIDE FIRST: a — Go? ($1,000+/hr self-reported, capped)", top
+    # evidenced fresh ask beats a bare inflated claim
+    rows = [{"lane": "bare", "status": "blocked", "ts": NOW, "seq": 9,
+             "decision": "Bare?", "cod": 10**9},
+            {"lane": "evid", "status": "needs_human", "ts": NOW, "seq": 1,
+             "decision": {"question": "Evidenced?", "cod": 10,
+                          "evidence": ["pr:12"]}}]
+    assert af.top_decision(rows, now=NOW + 60)["lane"] == "evid"
+    # stale/future-dated claims demote below fresh; stale-only banners
+    # labelled STALE instead of silently holding the top slot
+    rows = [{"lane": "old", "status": "needs_human",
+             "ts": NOW - 86400, "seq": 9, "decision": "Old?", "cod": 999},
+            {"lane": "fresh", "status": "blocked", "ts": NOW, "seq": 1,
+             "decision": "Fresh?", "cod": 5}]
+    assert af.top_decision(rows, now=NOW + 60)["lane"] == "fresh"
+    top = af.top_decision(rows[:1], now=NOW + 60)
+    assert top["stale"] and top["text"].startswith("STALE DECIDE FIRST:")
+    assert top["age_seconds"] == 86400 + 60
+    rows[0]["ts"] = NOW + 99999  # future-dated: also demoted/labelled
+    assert af.top_decision(rows, now=NOW + 60)["lane"] == "fresh"
+    assert af.top_decision(rows[:1], now=NOW + 60)["stale"]
+    # expired decision never banners, however large the cod claim
+    r = {"lane": "a", "status": "needs_human", "ts": NOW, "seq": 1,
+         "decision": {"question": "Expired?", "cod": 999,
+                      "expires_ts": NOW - 1}}
+    assert af.top_decision([r], now=NOW + 60) is None
+    r["decision"]["expires_ts"] = NOW + 3600
+    assert af.top_decision([r], now=NOW + 60)["lane"] == "a"
 
 
 def render(td, name, rows, *args):
@@ -125,6 +161,8 @@ def board_checks(td):
     data = json.load(open(dec + ".alt.json"))
     assert data["decision"]["lane"] == "publish"
     assert data["decision"]["cod"] == 50
+    assert data["decision"]["cod_source"] == "self-reported"
+    assert data["decision"]["stale"] is False
     assert data["reading_order"].startswith("decision banner,")
     assert "DECIDE" not in open(base + ".alt.txt").read()
     assert "decision" not in json.load(open(base + ".alt.json"))
@@ -185,7 +223,7 @@ def board_checks(td):
                            "ts": NOW, "seq": 50,
                            "decision": "Hire the contractor?", "cod": 80}]
     out = render(td, "offmap", rows)
-    assert "DECIDE FIRST: offmap — Hire the contractor? ($80/hr)" in \
+    assert "DECIDE FIRST: offmap — Hire the contractor? ($80/hr self-reported)" in \
         open(out + ".alt.txt").read()
 
     # over-long question at 280px: capped lines, ellipsis, full alt text

@@ -22,8 +22,13 @@ Mobile = vertical, <=480px, large text, full-word triage header. Reduced
 motion = one steady frame (no working pulse, no needs_human flash).
 Decision banner: a latest check-in may carry "decision" (the plain-words
 question) and "cod" (cost of delay, $/hr, number or "$50/hr" string).
-The costliest open decision renders as a steady top banner on frame 0,
-"DECIDE FIRST: lane — question ($50/hr)", desktop and mobile alike.
+The top open decision renders as a steady top banner on frame 0,
+"DECIDE FIRST: lane — question ($50/hr self-reported)", desktop and
+mobile alike. Cod is a self-reported claim: labelled as such and
+capped at COD_CAP_PER_HOUR for ranking/display. Fresh, evidenced
+asks outrank stale/future-dated or bare claims whatever cod they
+assert; a stale-only ask still banners, prefixed STALE. An expired
+decision (expires_ts in the past) never banners.
 No decision/cod fields -> no banner, byte-identical board and alt text.
 Micro wire is untouched; this is human-board only.
 Env: FLEET_MOBILE=1, FLEET_REDUCED_MOTION=1, FLEET_ALT=1 (explicit flags
@@ -141,6 +146,11 @@ HEADER_H = _l["header_h"] + 2 if THEME["header"].get("show", True) else 4
 WIRE_STATUS = {"working": "working", "done": "done", "blocked": "blocked",
                "fail": "failed", "failed": "failed", "?": "needs_human",
                "needs_human": "needs_human", "needs-human": "needs_human"}
+# Banner anti-gaming (panel K4), mirroring decision.py: self-reported
+# cod is capped and labelled; a check-in older than the board's stale
+# threshold (or future-dated / undated) is demoted and labelled STALE.
+COD_CAP_PER_HOUR = 1000.0
+BANNER_STALE_AFTER = 3600
 
 
 def font(size, bold=False):
@@ -218,46 +228,102 @@ def _parse_cod(value):
     return cod if math.isfinite(cod) and cod >= 0 else None
 
 
-def _decision_of(row):
+def _row_num(row, *fields):
+    for f in fields:
+        v = row.get(f) if isinstance(row, dict) else None
+        if isinstance(v, str) and re.fullmatch(r"-?\d+(\.\d+)?", v.strip()):
+            v = float(v)  # check-in ts/seq may arrive as digit strings
+        if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                and math.isfinite(v):
+            return float(v)
+    return None
+
+
+def _has_evidence(*values):
+    for v in values:
+        if isinstance(v, str) and v.strip():
+            return True
+        if isinstance(v, list) and any(
+                isinstance(e, str) and e.strip() for e in v):
+            return True
+    return False
+
+
+def _decision_of(row, now=None):
     """One check-in's open decision, or None. "decision" is the question
-    in plain words (or {"question": ..., "cod": ...}); "cod" alone falls
-    back to the note. A done lane's decision is closed, not a banner."""
-    if row.get("status") == "done":
+    in plain words (or {"question": ..., "cod": ..., "evidence": [...],
+    "expires_ts": ...}); "cod" alone falls back to the note. A done
+    lane's decision is closed, and an expired decision never banners.
+    Cod is self-reported: capped at COD_CAP_PER_HOUR and labelled.
+    A stale/future-dated/undated check-in is demoted and its banner
+    is prefixed STALE, so an old claim cannot silently hold the top
+    slot while other lanes move on (panel K4)."""
+    if not isinstance(row, dict) or row.get("status") == "done":
         return None
-    raw, cod = row.get("decision"), _parse_cod(row.get("cod"))
-    question = ""
+    now = int(time.time()) if now is None else int(now)
+    raw, cod_reported = row.get("decision"), _parse_cod(row.get("cod"))
+    question, evidence, expires = "", _has_evidence(row.get("evidence")), \
+        _row_num(row, "expires_ts")
     if isinstance(raw, dict):
         question = raw.get("question") or raw.get("text") or raw.get("ask") or ""
-        if cod is None:
-            cod = _parse_cod(raw.get("cod"))
+        if cod_reported is None:
+            cod_reported = _parse_cod(raw.get("cod"))
+        evidence = evidence or _has_evidence(raw.get("evidence"))
+        if expires is None:
+            expires = _row_num(raw, "expires_ts")
     elif isinstance(raw, str):
         question = raw
+    if expires is not None and now >= expires:
+        return None  # expired ask: re-propose, never banner stale
     question = _clean_text(question, 200) if isinstance(question, str) else ""
-    if not question and cod is None:
+    if not question and cod_reported is None:
         return None
     if not question:
         question = _clean_text(row.get("note") or "", 200) or "decision needed"
     lane = _clean_text(row.get("lane", ""), 64)
-    text = f"DECIDE FIRST: {lane} — {question}"
+    ts = _row_num(row, "ts")
+    stale = ts is None or ts <= 0 or now - ts > BANNER_STALE_AFTER \
+        or ts > now + 300
+    cod = min(cod_reported, COD_CAP_PER_HOUR) \
+        if cod_reported is not None else None
+    cod_capped = cod_reported is not None and cod_reported > COD_CAP_PER_HOUR
+    text = f"{'STALE ' if stale else ''}DECIDE FIRST: {lane} — {question}"
     if cod is not None:
         label = f"${cod:,.0f}" if cod == int(cod) else f"${cod:,.2f}"
-        text += f" ({label}/hr)"
+        text += f" ({label}{'+' if cod_capped else ''}/hr self-reported" \
+                + (", capped)" if cod_capped else ")")
+    seq = _row_num(row, "seq")
     return {"lane": lane, "question": question,
             "cod": (int(cod) if cod is not None and cod == int(cod) else cod),
+            "cod_reported": (int(cod_reported) if cod_reported is not None
+                             and cod_reported == int(cod_reported)
+                             else cod_reported),
+            "cod_capped": cod_capped,
+            "cod_source": "self-reported" if cod is not None else None,
+            "evidence_present": evidence,
+            "expires_ts": int(expires) if expires else None,
+            "stale": stale,
+            "age_seconds": int(now - ts) if ts and ts <= now else None,
             "status": row.get("status"), "text": text,
-            "_rank": (cod is not None, cod or 0.0,
+            # Fresh beats stale, evidenced beats bare, then capped cod,
+            # then needs_human, then newest. An inflated bare/stale
+            # claim cannot leapfrog a fresh evidenced ask.
+            "_rank": (not stale, evidence, cod is not None, cod or 0.0,
                       {"needs_human": 3, "blocked": 2, "failed": 1}.get(
                           row.get("status"), 0),
-                      int(row.get("ts", 0)), int(row.get("seq", 0) or 0))}
+                      int(ts or 0), int(seq or 0))}
 
 
-def top_decision(rows=None):
-    """Costliest open decision among latest check-ins (cod first, then
-    needs_human, then newest; lane A-Z breaks exact ties). Latest-per-lane
-    input means a newer check-in without decision/cod clears the banner."""
+def top_decision(rows=None, now=None):
+    """Top open decision among latest check-ins: fresh before stale,
+    evidenced before bare, then capped self-reported cod, then
+    needs_human, then newest; lane A-Z breaks exact ties.
+    Latest-per-lane input means a newer check-in without
+    decision/cod clears the banner."""
     rows = LATEST.values() if rows is None else rows
-    cands = [d for d in (_decision_of(r) for r in sorted(
-        rows, key=lambda r: str(r.get("lane", "")))) if d]
+    cands = [d for d in (_decision_of(r, now) for r in sorted(
+        rows, key=lambda r: str(r.get("lane", ""))
+        if isinstance(r, dict) else "")) if d]
     if not cands:
         return None
     best = max(cands, key=lambda d: d["_rank"])

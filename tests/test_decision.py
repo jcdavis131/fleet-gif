@@ -5,7 +5,7 @@ approve/reject/redirect, labelled what-if, hash-chain audit, back-compat
 with legacy rows carrying none of the optional fields. Panel-HOLD
 counterexamples: lane-minted receipts, resurrect/re-scope of an approved
 gate, audit-log truncation/rewrite. Hermetic tmp."""
-import json, os, subprocess, sys, tempfile
+import json, math, os, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import decision as D
 
@@ -81,7 +81,7 @@ assert "decided-one" not in ids and "mystery" in ids and "legacy" in ids
 assert next(i for i in q if i["id"] == "mystery")["class"] == "gate"
 top = q[0]
 assert top["cost_of_delay_per_hour"] == 500
-assert top["cost_of_delay_source"] == "explicit"
+assert top["cost_of_delay_source"] == "self-reported"
 assert "$500.00/h" in top["explain"] and "blast" in top["explain"]
 assert top["delay_cost_so_far"] == 500.0  # waited 1h
 legacy = next(i for i in q if i["id"] == "legacy")
@@ -532,6 +532,101 @@ with tempfile.TemporaryDirectory() as td:
          "--checkins", chkf, "--now", str(NOW), "digest"],
         capture_output=True, text=True)
     assert out.returncode == 0 and out.stdout == "", out  # silent: no exception
+
+# --- panel residuals K4/K8: gameable ranking, dedupe, NaN/negative
+# Inflated self-reported rank+cod with no evidence/expiry cannot buy
+# the top slot from a modest evidenced, expiring proposal.
+modest = prop("modest", rank={"blast": .1, "urgency": .1, "age": .1,
+                              "value": .1},
+              cost_of_delay_per_hour=10)
+inflated = prop("inflated", expires=None, evidence=[],
+                rank={"blast": 99, "urgency": 99, "age": 99, "value": 99},
+                cost_of_delay_per_hour=10**9)
+q = D.queue([inflated, modest], [], NOW)
+assert [i["id"] for i in q] == ["modest", "inflated"], q
+inf = q[1]
+assert inf["ranking_demoted"] and inf["demotion_reasons"] == [
+    "missing evidence", "missing expires_ts"], inf
+assert inf["cost_of_delay_per_hour"] == D.COD_CAP_PER_HOUR
+assert inf["cost_of_delay_reported_per_hour"] == 10**9
+assert inf["cost_of_delay_capped"] and "self-reported" in \
+    inf["cost_of_delay_source"] and "capped" in inf["explain"]
+assert all(v <= 1 for v in inf["rank"].values()), inf["rank"]
+assert inf["score"] <= D.SCORE_CAP * D.DEMOTION_FACTOR
+assert "DEMOTED" in inf["explain"]
+# each missing leg demotes on its own; far-future expiry is no expiry;
+# blank evidence entries are no evidence
+for did, kw in (("no-evidence", dict(evidence=["  "])),
+                ("no-expiry", dict(expires=None)),
+                ("far-expiry", dict(expires=NOW + 365 * 86400)),
+                ("future-ts", dict(ts=NOW + 99999))):
+    bad = prop(did, cost_of_delay_per_hour=999,
+               rank={"blast": 1, "urgency": 1, "age": 1, "value": 1}, **kw)
+    q = D.queue([bad, modest], [], NOW)
+    assert q[0]["id"] == "modest" and q[1]["ranking_demoted"], (did, q)
+# evidenced + expiring still caps cod/rank and labels self-reported
+q = D.queue([prop("capped", rank={"blast": 5, "urgency": -5, "age": 5,
+                                  "value": 5},
+                  cost_of_delay_per_hour=10**9)], [], NOW)
+assert q[0]["cost_of_delay_per_hour"] == 1000
+assert q[0]["rank"] == {"blast": 1, "urgency": 0, "age": 1, "value": 1}
+assert q[0]["score"] <= D.SCORE_CAP and not q[0]["ranking_demoted"]
+# negative/NaN/inf cod claims are ignored, never negative delay cost
+for bad_cod in (-50, math.nan, math.inf):
+    q = D.queue([prop("badcod", cost_of_delay_per_hour=bad_cod)], [], NOW)
+    assert q[0]["cost_of_delay_per_hour"] == 0, bad_cod
+    assert "unknown" in q[0]["cost_of_delay_source"]
+# dedupe spam: same question/scope/options under new ids = one slot,
+# copies named, score not boosted; distinct scope/options stay
+spam = [prop(f"spam{i}", question="Ship it?", scope="ship the thing",
+             agent=f"a{i}", lane=f"l{i}", cost_of_delay_per_hour=100 * i)
+        for i in range(5)]
+q = D.queue(spam + [prop("other-scope", question="Ship it?",
+                         scope="ship the other thing"),
+                    prop("other-opts", question="Ship it?",
+                         scope="ship the thing",
+                         options=[{"key": "maybe", "label": "Maybe",
+                                   "consequence": "wait"}])], [], NOW)
+assert sorted(i["id"] for i in q) == ["other-opts", "other-scope",
+                                      "spam0"], q
+rep = next(i for i in q if i["id"] == "spam0")
+assert rep["duplicate_count"] == 4
+assert rep["duplicate_ids"] == ["spam1", "spam2", "spam3", "spam4"]
+assert "deduped" in rep["explain"]
+assert D.queue([modest], [], NOW, limit=0) == []
+raises(lambda: D.queue([modest], [], NOW, limit=-1), 2)
+raises(lambda: D.digest([modest], [], NOW, limit=-1), 2)
+# budget K8: negative/NaN/inf ignored (never offset real lanes),
+# flat+nested counts once, zero cap, overflow totals -> unknown
+chk = [lane("a", "neg", "working", spent_usd=-100, budget_usd=-10),
+       lane("a", "nan", "working", spent_usd=math.nan,
+            budget_usd=math.inf),
+       lane("a", "real", "working", spent_usd=5, budget_usd=10,
+            spent_tokens=400, budget_tokens=1000,
+            spent={"tokens": 400}, budget={"tokens": 1000})]
+b = D.budget(chk, NOW)
+assert (b["usd"]["spent"], b["usd"]["budget"]) == (5, 10), b
+assert (b["tokens"]["spent"], b["tokens"]["budget"]) == (400, 1000), b
+assert D.budget([lane("a", "neg", "working", spent_usd=-1,
+                      budget_usd=-1)], NOW)["usd"]["status"] == "unknown"
+zero = D.budget([lane("a", "z", "working", spent_usd=1, budget_usd=0)],
+                NOW)
+assert zero["usd"]["status"] == "over" and zero["usd"]["pct_used"] is None
+big = D.budget([lane("a", "b1", "working", spent_tokens=1e308,
+                     budget_tokens=1e308),
+                lane("a", "b2", "working", spent_tokens=1e308,
+                     budget_tokens=1e308)], NOW)
+assert big["tokens"]["spent"] is None
+assert big["tokens"]["status"] == "unknown"
+json.dumps(big, allow_nan=False)  # no inf/NaN leaks into JSON
+json.dumps(D.queue([inflated, modest], [], NOW), allow_nan=False)
+# what-if K8: NaN/inf/negative/bool/str/huge horizons refused
+for bad_wait in (math.nan, math.inf, -1, True, "24", 10**9):
+    raises(lambda bad_wait=bad_wait: D.what_if(
+        events, [], "pricey", wait_hours=bad_wait, now=NOW), 2)
+w0 = D.what_if(events, [], "pricey", wait_hours=0, now=NOW)
+assert w0["delay_cost_if_wait"] == 0
+json.dumps(w0, allow_nan=False)
 
 # no shell execution primitives in the engine
 src = open(os.path.join(ROOT, "decision.py")).read()
