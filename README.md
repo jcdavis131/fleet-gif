@@ -100,6 +100,19 @@ glanceable image:
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## What's new in v1.1 — shine: attention surfaces
+
+Ranked by attention saved. **Decision cards** (`python3 shine.py cards
+--format html|md|json`): ranked, scope/evidence/expiry/cost-of-delay
+(unknown stays unknown), each option a copyable hash-bound `act` command —
+links never mutate. **Clickable companions by default**: every check-in
+regenerates `fleet.hotspots.svg/.html` + `fleet-cards.html`
+(`FLEET_NO_COMPANIONS=1` opts out; regenerated, not live-push).
+**Voice** (`shine.py voice`): ≤28-word spoken summary, no TTS dependency.
+**Health** (`shine.py health`): counts + freshness only — no health score,
+it would bury exceptions. **Onboard 60s** (`shine.py onboard`): seeded
+synthetic needs-you → card → act → unblocked demo.
+
 ## What's new in v1.0 — decisions, not status
 
 Attention is scarce. v1 ranks what needs a human by **cost of delay**,

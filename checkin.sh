@@ -251,3 +251,9 @@ if ! _render "$1" "$2"; then
   exit 4
 fi
 rm -f .render-spool
+# v1.1 companions by default: clickable SVG/HTML + decision cards, regenerated
+# (not live-push). Best-effort: companion failure never loses the check-in.
+if [ "$FLEET_NO_COMPANIONS" != 1 ]; then
+  python3 hotspots.py checkins.jsonl >/dev/null 2>&1 || true
+  python3 shine.py cards --format html --out fleet-cards.html >/dev/null 2>&1 || true
+fi
