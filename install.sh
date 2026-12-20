@@ -143,7 +143,7 @@ say "install prefix: $PREFIX$([ "$PREFIX" = "$SRC" ] && echo ' (in place)')"
 # --- file copy (prefix installs only; state never overwritten) -------
 # Keep in sync with the share/fleet-gif list in
 # packaging/homebrew/fleet-gif.rb (tests/test_integrations.py guards both).
-RUNTIME_FILES="main.rs checkin.sh update.sh install.sh command.py command.sh micro.py codec.py
+RUNTIME_FILES="main.rs checkin.sh cron-checkin.sh update.sh install.sh command.py command.sh micro.py codec.py
 flowchart.py arch_fleet.py theme.py bench_tokens.py bench_stress.py
 sync.py watch.sh doctor.py action.yml micro-dict.json
 SKILL.md README.md LICENSE NOTICE"
@@ -151,7 +151,7 @@ SKILL.md README.md LICENSE NOTICE"
 # examples (themes/integrations/sync fixtures), docs, the integrations
 # package, and the Rust core source watch.sh builds from.
 RUNTIME_DIRS="examples docs integrations rust"
-EXEC_FILES="checkin.sh update.sh install.sh command.py command.sh micro.py codec.py flowchart.py arch_fleet.py bench_tokens.py bench_stress.py sync.py watch.sh doctor.py"
+EXEC_FILES="checkin.sh cron-checkin.sh update.sh install.sh command.py command.sh micro.py codec.py flowchart.py arch_fleet.py bench_tokens.py bench_stress.py sync.py watch.sh doctor.py"
 
 copy_if_changed() { # src dst
   refuse_symlink "$1"

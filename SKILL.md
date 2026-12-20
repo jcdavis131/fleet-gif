@@ -41,6 +41,13 @@ next successful check-in drains the spool.
   marked `failed` by the conductor after inspection, not refreshed.
 - Correct mistakes by appending a newer line; never edit the JSONL.
 
+## Scheduled lanes (cron)
+
+Terminal check-in only at end of run (short jobs never `working`
+at start — it ages stale between runs): `./cron-checkin.sh <job-id>
+done|failed|blocked|needs_human "<receipt>"` (agent=`cron`,
+lane=job id, quiet). Pattern + wire/skip table: `docs/CRON.md`.
+
 ## Commands (cooperative, single host)
 
 ```sh

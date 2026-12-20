@@ -143,4 +143,6 @@ is inert data however shell-like it looks:
   `command.sh` directly for those. A failed assign that actually
   landed (e.g. lock timeout after append) can duplicate if you
   re-send — check `command.sh poll` first.
-- Windows is untested; `stty`/`flock` assumptions are POSIX.
+- Windows: `watch --once` is CI-tested; live watch needs `stty`
+  (POSIX), so raw key polling is unavailable there. Locking itself
+  is std `File::try_lock` on every platform.

@@ -21,8 +21,58 @@ Synced content is inert data: this module never runs a shell or any
 external process, however shell-like a note looks. No network: file
 transport (git/rsync/Syncthing/shared folder) is the operator's job.
 """
-import argparse, fcntl, hashlib, hmac, json, os, re, secrets, stat
+import argparse, hashlib, hmac, json, os, re, secrets, stat
 import sys, tempfile, time
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; msvcrt byte-range lock, flock shape
+    import msvcrt as _msvcrt
+
+    class _FcntlShim:
+        """flock(fd, op) over msvcrt.locking: locks byte 0 of the lock
+        file (overlaps the Rust core's whole-file LockFileEx, so the
+        writers still exclude each other). Contention raises
+        BlockingIOError, the same signal the POSIX call sites catch;
+        a blocking LOCK_EX retries until taken; LOCK_UN never raises
+        (closing the handle releases the lock regardless)."""
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & _FcntlShim.LOCK_UN:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return
+            while True:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as exc:
+                    if op & _FcntlShim.LOCK_NB:
+                        raise BlockingIOError(
+                            "lock held by another process") from exc
+                    time.sleep(0.02)
+
+    fcntl = _FcntlShim()
+
+def _fsync_dir(path):
+    """Directory fsync: makes a new directory entry durable. POSIX
+    only -- Windows cannot open a directory handle, so this is
+    best-effort there (the file itself is already fsynced)."""
+    try:
+        dfd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 ALG = "hmac-sha256"
 GENESIS = "0" * 64
@@ -318,7 +368,16 @@ def sign(directory, host, key, agent, lane, status, note, ts=None):
         size = os.fstat(fd).st_size
         if size > MAX_SEGMENT_BYTES:
             _bad(f"{host}: segment over {MAX_SEGMENT_BYTES} bytes")
-        data = os.pread(fd, size, 0) if size else b""
+        # lseek+read, not os.pread (POSIX-only): we hold the lock and
+        # the fd is O_APPEND, so the offset cannot affect the write.
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while sum(map(len, chunks)) < size:
+            chunk = os.read(fd, size - sum(map(len, chunks)))
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
         rows = _verify_bytes(data, host, key, now=None, skew=0)
         if rows and ts < rows[-1]["ts"]:
             raise SyncError(
@@ -334,11 +393,7 @@ def sign(directory, host, key, agent, lane, status, note, ts=None):
         os.write(fd, line)
         os.fsync(fd)
         if not rows:  # new file: make the directory entry durable too
-            dfd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+            _fsync_dir(directory)
         return row
     finally:
         os.close(fd)
@@ -519,11 +574,7 @@ def _write_merged(rows, out, directories):
                     separators=(",", ":"), ensure_ascii=True) + "\n")
             fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp, out)
-        dfd = os.open(parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        _fsync_dir(parent)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)

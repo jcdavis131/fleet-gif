@@ -26,7 +26,42 @@ Examples:
 Chief->human is words, never micro. Decisions/blockers/fails only
 escalate; everything else rolls up as counts.
 """
-import fcntl, json, os, re, sys
+import json, os, re, sys, time
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; msvcrt byte-range lock, flock shape
+    import msvcrt as _msvcrt
+
+    class _FcntlShim:
+        """flock(fd, op) over msvcrt.locking: locks byte 0 of the lock
+        file (overlaps the Rust core's whole-file LockFileEx, so the
+        writers still exclude each other). Contention raises
+        BlockingIOError, the same signal the POSIX call sites catch;
+        a blocking LOCK_EX retries until taken; LOCK_UN never raises
+        (closing the handle releases the lock regardless)."""
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & _FcntlShim.LOCK_UN:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return
+            while True:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as exc:
+                    if op & _FcntlShim.LOCK_NB:
+                        raise BlockingIOError(
+                            "lock held by another process") from exc
+                    time.sleep(0.02)
+
+    fcntl = _FcntlShim()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REG = os.environ.get("FLEET_LANES", os.path.join(HERE, "micro-lanes.json"))

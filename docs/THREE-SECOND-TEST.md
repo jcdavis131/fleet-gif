@@ -14,6 +14,19 @@ person understanding. This document is the protocol for earning (or
 killing) the claim with real people; until it is run and scored, every
 "3-second" mention in this repo means the design target, not a result.
 
+## Ready-to-run kit (v0.4)
+
+`study/` makes this protocol runnable without changing it:
+`study/gen_stimuli.py` generates the 8 synthetic scenarios below
+(GIF + static frame-0 PNG, ground truth cross-checked against the
+renderer's triage line, seeded counterbalanced `session_plan.csv`,
+sha256 manifest), `study/RECRUITMENT.md` is the posting / screener /
+consent / verbatim facilitator script, and `study/score.py` scores a
+responses CSV against the pre-registered bars (Wilson intervals, arms
+never pooled, n<24 naive = `INSUFFICIENT_N`, no claim). The kit
+existing changes nothing about the claim: **still NOT YET RUN** until
+real participants are recruited and scored.
+
 ## The claim under test
 
 > A person who has never seen fleet-gif, shown the grid GIF (frame 0,

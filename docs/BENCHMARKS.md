@@ -30,7 +30,7 @@ pinned method, corpus + bench hashes).
 | flowchart base render | 76,156 B, ~463 ms median (2026-12-17) | 40 cells, 840×686, 5 runs |
 | flowchart stacked update | 2,095–2,249 B (2.8–3.0% of base), 32–93 ms (2026-12-17, 40-cell board) | 3 updates, same board |
 | flowchart example (shipped spec) | **base 28,131 B; updates +2,398/+2,475/+2,608 B = 8.5–9.3% of base (2026-12-19 re-measure; prior render 8.4% median update) — breaches the old flat 5% kill line, see §4 reset** | 13 cells, 840×314, synthetic; exact bytes vary with header stamp |
-| flowchart mobile hero (`assets/flowchart.gif`) | **42,843 B, 400×1372, 1 frame (2026-12-20 hero theme; exact bytes vary with the header stamp)** | `--mobile --width 400`, shipped spec, alt sidecars |
+| flowchart mobile hero (`assets/flowchart.gif`) | **45,795 B, 400×1430, 1 frame (2026-12-20 hero theme, v0.4 mobile legibility; exact bytes vary with the header stamp)** | `--theme examples/themes/hero.json --mobile --width 400 --alt`, shipped spec, alt sidecars |
 | binary | 4,715,816 B unstripped; **519,896 B stripped = 520 KB (measured 2026-12-19)** | `rustc -O main.rs` + `strip`, zero crates |
 | idle drain | **0** | no daemon, server, network, or polling |
 
@@ -205,7 +205,7 @@ python3 bench_tokens.py --json # byte-stable machine-readable form + corpus sha2
 python3 bench_tokens.py --corpus checkins.jsonl  # your real log; coverage reported
 python3 bench_tokens.py --lanes PATH   # explicit registry override (labelled; changes bench_sha256)
 python3 flowchart.py demo      # synthetic board + 3 stacked updates, byte counts
-python3 flowchart.py render examples/flowchart.spec.json assets/flowchart.gif --mobile --width 400  # hero regen
+python3 flowchart.py render examples/flowchart.spec.json assets/flowchart.gif --theme examples/themes/hero.json --mobile --width 400 --alt  # hero regen
 ```
 
 ## Panel hardening (2026-12-17)
@@ -222,3 +222,22 @@ drops; spool append/drain serialize on `checkins.spool.lock`, D1 fix). Realistic
 kill; docs/COMMANDS.md), mobile/alt/reduced-motion boards, and the
 60-cell scale cap. Human 3-second test: NOT YET RUN
 (docs/THREE-SECOND-TEST.md).
+
+## Lane C (v0.4, 2026-12-20): cron wiring + check-in cuts
+
+Interleaved old-vs-new on a loaded host (parallel lanes; medians,
+21 runs small / 7 runs 100k — ratios are the claim, not absolutes):
+
+| operation | before | after |
+|---|---|---|
+| JSONL row (`seed/lane-a working tick`) | 102 B | **91 B** (compact separators, Rust `row_json` parity) |
+| check-in stdout, `FLEET_QUIET=1` / `cron-checkin.sh` | 109 B | **0 B** (~25 tokens/run saved in cron/agent bodies) |
+| check-in defer, 100k-row JSONL (10.3 MB) | 457 ms | **51 ms** (tail-seq fast path; full-scan fallback on corrupt/seq-less tail) |
+| check-in full render, 100k rows | 952 ms | **426 ms** (remaining ~375 ms is `main.rs` full-file parse — next cut, not done) |
+| check-in full/defer, small fleet | — | within noise of before (host load swamps ±10%) |
+
+Tail-seq trade: exact under the append-only/never-edit SSOT rule
+(writers assign seq monotonically under lock); a hand-edited file
+whose max seq sits before a valid tail could reuse a seq. Corrupt
+or seq-less tail falls back to the exact full scan. Scheduled-lane
+pattern/helper: `docs/CRON.md`, `cron-checkin.sh`.

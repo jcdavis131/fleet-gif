@@ -378,6 +378,45 @@ def arch_checks(td):
     assert im.n_frames == 1 and im.size[0] <= 480
 
 
+def legibility_checks(td):
+    """v0.4 mobile polish: font floor, narrow 4-line cells, title
+    wrap (no 2-line truncation), ink contrast >= 4.5 in every preset."""
+    assert min(fc.MOBILE_FONTS.values()) >= 13, fc.MOBILE_FONTS
+    assert fc.MOBILE_FONTS["bar"] >= 14 and fc.MOBILE_FONTS["wire"] >= 14
+    assert fc._mobile_cell_h(280) > fc._mobile_cell_h(400) == fc.MOBILE_CELL_H
+    spec = json.load(open(os.path.join(ROOT, "examples", "flowchart.spec.json")))
+    hdr = fc._mobile_header(spec, 280)
+    assert "…" not in " ".join(hdr["title_lines"]), hdr["title_lines"]
+    assert " ".join(hdr["title_lines"]) == " ".join(spec["title"].split()), hdr["title_lines"]
+    # narrow render + stacked update keep geometry (patch rect = cell)
+    out = os.path.join(td, "narrow.gif")
+    (w, h), _, _ = fc.render(copy.deepcopy(spec), out, mobile=True, width=280)
+    assert w == 280 and h > 1000, (w, h)
+    fc.stack_update(spec, out, "cur", "done", "87")
+    assert Image.open(out).n_frames == 3
+    # contrast: ink chosen per fill, every preset, status + header fills;
+    # stage/legend words are theme ink on bg
+    import theme as _theme
+
+    def lum(c):
+        f = lambda v: (v / 255 / 12.92 if v / 255 <= 0.03928
+                       else ((v / 255 + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+
+    def ratio(a, b):
+        x, y = lum(a), lum(b)
+        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+
+    for name in _theme.PRESETS:
+        cols = _theme.colors(_theme.load(name))
+        for key in ("working", "done", "blocked", "failed",
+                    "needs_human", "stalled", "header_ok",
+                    "header_warn", "header_alert"):
+            r = ratio(cols[key], fc._ink_on(cols[key]))
+            assert r >= 4.5, (name, key, round(r, 2))
+        assert ratio(cols["ink"], cols["bg"]) >= 4.5, name
+
+
 def main():
     for k in ("FLEET_MOBILE", "FLEET_REDUCED_MOTION", "FLEET_ALT", "FLEET_THEME"):
         os.environ.pop(k, None)
@@ -385,6 +424,7 @@ def main():
         flowchart_checks(td)
         counterexample_checks(td)
         arch_checks(td)
+        legibility_checks(td)
     print("test_mobile_a11y PASS mobile<=480 vertical large-text, PNG+alt txt/json, "
           "reduced-motion 1-frame, triage header frame0, desktop preserved")
 

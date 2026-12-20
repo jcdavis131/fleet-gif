@@ -11,7 +11,57 @@ Notes are inert data -- this module never runs a shell or external process.
 kill = cooperative stop request the target polls for and acks; it does
 not signal, stop, or otherwise touch any process.
 """
-import argparse, fcntl, json, os, re, sys, time, uuid
+import argparse, json, os, re, sys, time, uuid
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; msvcrt byte-range lock, flock shape
+    import msvcrt as _msvcrt
+
+    class _FcntlShim:
+        """flock(fd, op) over msvcrt.locking: locks byte 0 of the lock
+        file (overlaps the Rust core's whole-file LockFileEx, so the
+        writers still exclude each other). Contention raises
+        BlockingIOError, the same signal the POSIX call sites catch;
+        a blocking LOCK_EX retries until taken; LOCK_UN never raises
+        (closing the handle releases the lock regardless)."""
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & _FcntlShim.LOCK_UN:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return
+            while True:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as exc:
+                    if op & _FcntlShim.LOCK_NB:
+                        raise BlockingIOError(
+                            "lock held by another process") from exc
+                    time.sleep(0.02)
+
+    fcntl = _FcntlShim()
+
+def _fsync_dir(path):
+    """Directory fsync: makes a new directory entry durable. POSIX
+    only -- Windows cannot open a directory handle, so this is
+    best-effort there (the file itself is already fsynced)."""
+    try:
+        dfd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 KINDS = ("assign", "redirect", "kill")          # ack is the consume verb
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
@@ -179,9 +229,7 @@ def _write_row(path, row, rows, now):
         os.fsync(out)
     finally:
         os.close(out)
-    dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
-    try: os.fsync(dfd)
-    finally: os.close(dfd)
+    _fsync_dir(os.path.dirname(os.path.abspath(path)))
     return row
 
 

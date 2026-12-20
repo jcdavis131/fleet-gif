@@ -7,12 +7,14 @@
 //! spools to `checkins.spool.jsonl` (exit 3 at the CLI) and the next
 //! successful check-in drains it in spool order.
 //!
-//! Locking without dependencies: the CLI re-executes itself under
-//! the system `flock` (`flock -w T --conflict-exit-code 3 <lock>
-//! <self> __checkin-append ...`), so Rust and `checkin.sh` writers
-//! exclude each other on the same lock file. The hidden child does
-//! the actual append; arguments travel as argv, never through a
-//! shell, so a note is inert data however shell-like it looks.
+//! Locking without dependencies: `std::fs::File::try_lock`
+//! (stable since Rust 1.89) on the same lock file `checkin.sh`
+//! flocks. On Unix std locking is `flock(2)`, so Rust and shell
+//! writers still exclude each other; on Windows it is
+//! `LockFileEx`, so a native Windows check-in appends (and drains
+//! the spool) instead of spooling for want of a `flock` program.
+//! No re-exec, no shell: a note is inert data however shell-like
+//! it looks.
 //!
 //! Honest gaps vs `checkin.sh`: no `--micro` decode, no `MICRO=1` /
 //! `ARCH=1` modes, and the render that follows is a full render
@@ -22,7 +24,7 @@
 //! render, so an unlocked render could rename a stale GIF over a
 //! newer one a concurrent check-in just wrote — burying its
 //! `needs_human`. [`render_fresh`] therefore renders unlocked,
-//! then re-checks the input under the flock and renames only if
+//! then re-checks the input under the lock and renames only if
 //! the input is byte-identical to the snapshot rendered; on a
 //! change it reloads and re-renders, with a final render-under-
 //! lock fallback so it cannot livelock under a burst.
@@ -173,11 +175,13 @@ fn spool_stem(spool: &Path) -> String {
         .unwrap_or(name)
 }
 
-/// RAII spool flock (blocking; holders only append or rename, so
-/// waits are short). Zero dependencies: `flock(2)` via a direct
-/// libc declaration on unix. If the lock cannot be taken (non-unix,
-/// filesystem without flock) the guard is inert and the caller
-/// proceeds unlocked — append anyway, never drop the row.
+/// RAII spool lock (blocking; holders only append or rename, so
+/// waits are short). Zero dependencies: `File::lock` is `flock(2)`
+/// on Unix (same file the Python spool lock flocks, so the two
+/// writers exclude each other) and `LockFileEx` on Windows. If
+/// the lock cannot be taken (filesystem without locking) the
+/// guard is inert and the caller proceeds unlocked — append
+/// anyway, never drop the row.
 struct SpoolLock {
     _file: Option<std::fs::File>,
 }
@@ -190,17 +194,11 @@ fn spool_lock(checkins: &Path) -> SpoolLock {
         .truncate(false)
         .open(&path)
         .ok();
-    #[cfg(unix)]
     if let Some(f) = &file {
-        use std::os::unix::io::AsRawFd;
-        extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
-        }
-        // LOCK_EX = 2 on Linux/macOS/BSD. Blocking: see struct docs.
-        let _ = unsafe { flock(f.as_raw_fd(), 2) };
+        let _ = f.lock();
     }
     SpoolLock { _file: file }
-    // Dropping the file closes the fd and releases the flock.
+    // Dropping the file closes the handle and releases the lock.
 }
 
 fn sync_parent(path: &Path) {
@@ -262,9 +260,9 @@ pub struct AppendOutcome {
     pub drained: usize,
 }
 
-/// Append one check-in row. **Caller must hold the flock** (the CLI
-/// guarantees this by re-executing under `flock`; tests call this
-/// directly on private temp files). Drains the spool first, in
+/// Append one check-in row. **Caller must hold the main lock**
+/// ([`append_with_lock`] is the locking entry point; tests call
+/// this directly on private temp files). Drains the spool first, in
 /// spool order, assigning fresh seqs; a corrupt spool row becomes
 /// an `error/spool` failed row (checkin.sh parity), never dropped
 /// and never fatal. The spool is renamed aside under the spool
@@ -435,6 +433,45 @@ pub fn append_under_lock(
     Ok(AppendOutcome { seq, drained })
 }
 
+/// Outcome of [`append_with_lock`]: appended under the main lock,
+/// or the lock was unavailable and the caller must spool (never
+/// drop) — the `checkin.sh` exit-3 path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockedAppend {
+    Appended(AppendOutcome),
+    /// Lock timeout / lock error, with the reason for the receipt.
+    Unavailable(String),
+}
+
+/// Locking entry point: take the main lock (`.fleet-gif.lock`,
+/// the `checkin.sh` lock file) with a deadline, then
+/// [`append_under_lock`] — spool drain included, on every
+/// platform std locking supports (Unix `flock(2)`, Windows
+/// `LockFileEx`). Validation errors return `Err` before any lock
+/// attempt, so a bad row never spools. A lock that cannot be
+/// taken within `timeout` (or at all) is `Unavailable`, never an
+/// unlocked append: seq uniqueness is a lock guarantee.
+pub fn append_with_lock(
+    checkins: &Path,
+    agent: &str,
+    lane: &str,
+    status: &str,
+    note: &str,
+    ts: i64,
+    timeout: std::time::Duration,
+) -> Result<LockedAppend, String> {
+    validate_name(agent, "agent")?;
+    validate_name(lane, "lane")?;
+    validate_status(status)?;
+    validate_note(note)?;
+    match acquire_main_lock(checkins, timeout, true) {
+        Ok(_guard) => Ok(LockedAppend::Appended(append_under_lock(
+            checkins, agent, lane, status, note, ts,
+        )?)),
+        Err(why) => Ok(LockedAppend::Unavailable(why)),
+    }
+}
+
 /// Spool one row when the lock is unavailable (checkin.sh parity:
 /// exit 3 at the CLI, row never dropped). The spooled row carries
 /// `"spooled":true` and no seq; the draining check-in assigns seqs
@@ -504,15 +541,24 @@ fn fleet_of(snap: &Snapshot) -> Fleet {
     }
 }
 
-/// RAII main flock (`.fleet-gif.lock`, the checkin.sh lock).
-/// Acquired non-blocking with a deadline; on a filesystem without
-/// flock the guard is inert and freshness falls back to the
-/// snapshot check alone (best effort, NFS is documented undefined).
+/// RAII main lock (`.fleet-gif.lock`, the checkin.sh lock file).
+/// Acquired non-blocking with a deadline via `File::try_lock`
+/// (`flock(2)` on Unix — interops with `checkin.sh` — and
+/// `LockFileEx` on Windows). `strict` (check-in append): any
+/// lock error is `Err`, so the caller spools instead of
+/// appending unlocked. Non-strict (render freshness): a
+/// filesystem without locking yields an inert guard and
+/// freshness falls back to the snapshot check alone (best
+/// effort, NFS is documented undefined).
 struct MainLock {
     _file: Option<std::fs::File>,
 }
 
-fn acquire_main_lock(input: &Path, deadline: std::time::Duration) -> Result<MainLock, String> {
+fn acquire_main_lock(
+    input: &Path,
+    deadline: std::time::Duration,
+    strict: bool,
+) -> Result<MainLock, String> {
     let path = lock_path(input);
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -520,30 +566,26 @@ fn acquire_main_lock(input: &Path, deadline: std::time::Duration) -> Result<Main
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("cannot open lock {}: {}", path.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        extern "C" {
-            fn flock(fd: i32, operation: i32) -> i32;
-        }
-        // LOCK_EX|LOCK_NB = 2|4 on Linux/macOS/BSD.
-        let start = std::time::Instant::now();
-        loop {
-            if unsafe { flock(file.as_raw_fd(), 6) } == 0 {
-                break;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= deadline {
+                    return Err(format!(
+                        "lock timeout after {}s on {} (another check-in/render holds it)",
+                        deadline.as_secs_f64(),
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            // EWOULDBLOCK/EAGAIN: 11 on Linux, 35 on macOS/BSD.
-            if !matches!(errno, Some(11) | Some(35)) {
-                break; // no flock here: inert guard, check-only
+            Err(std::fs::TryLockError::Error(e)) => {
+                if strict {
+                    return Err(format!("cannot lock {}: {}", path.display(), e));
+                }
+                break; // no locking here: inert guard, check-only
             }
-            if start.elapsed() >= deadline {
-                return Err(format!(
-                    "lock timeout on {} (another check-in/render holds it)",
-                    path.display()
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
     Ok(MainLock { _file: Some(file) })
@@ -631,7 +673,7 @@ pub fn render_fresh_with_hook(
         let gif = render_gif(&fleet, now, &RenderOpts::default(), frames);
         hook(attempt);
         let tmp = write_tmp_gif(out, &gif)?;
-        match acquire_main_lock(input, std::time::Duration::from_secs(2)) {
+        match acquire_main_lock(input, std::time::Duration::from_secs(2), false) {
             Ok(_guard) => {
                 if snapshot(input) == snap {
                     let bytes = gif.len();
@@ -657,7 +699,7 @@ pub fn render_fresh_with_hook(
     }
     // Final attempt under the lock: appends wait for one render
     // (milliseconds), freshness is then unconditional.
-    let _guard = acquire_main_lock(input, std::time::Duration::from_secs(10))?;
+    let _guard = acquire_main_lock(input, std::time::Duration::from_secs(10), false)?;
     let snap = snapshot(input);
     check_snap(&snap)?;
     let fleet = fleet_of(&snap);

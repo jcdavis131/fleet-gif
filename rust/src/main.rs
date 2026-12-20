@@ -13,9 +13,11 @@
 //!   fleet-gif-core [checkins.jsonl] [out.gif] [now_epoch]   (legacy)
 //!
 //! `render` is the legacy positional form with a name. `checkin`
-//! appends one row under the same `.fleet-gif.lock` flock as
-//! checkin.sh (by re-executing itself under `flock`), spools when
-//! the lock is unavailable, then full-renders. `watch` is the live
+//! appends one row under the same `.fleet-gif.lock` lock file as
+//! checkin.sh (std `File::try_lock`: `flock(2)` on Unix,
+//! `LockFileEx` on Windows — native Windows appends and drains
+//! the spool, no `flock` program needed), spools when the lock
+//! is unavailable, then full-renders. `watch` is the live
 //! terminal triage view (docs/WATCH.md): poll-mtime refresh, j/k
 //! exception focus, confirm-gated ack/assign via `command.sh`.
 //!
@@ -560,46 +562,6 @@ fn validate_checkin(args: &CheckinArgs) -> CliResult<()> {
     Ok(())
 }
 
-/// Hidden child: runs under `flock`, does the append, prints
-/// `seq=N drained=M`. Exit codes avoid 1 so the parent can tell a
-/// flock timeout (exit 1 without --conflict-exit-code support)
-/// apart from a child failure.
-fn run_append_child(argv: &[String]) -> CliResult<()> {
-    let args = parse_checkin_args(argv)?.ok_or_else(|| "append child: no args".to_string())?;
-    validate_checkin(&args)?;
-    let outcome = checkin::append_under_lock(
-        &args.file,
-        &args.agent,
-        &args.lane,
-        &args.status,
-        &args.note,
-        args.now,
-    )
-    .map_err(|e| CliError::new(e, 4))?;
-    println!("seq={} drained={}", outcome.seq, outcome.drained);
-    Ok(())
-}
-
-enum LockOutcome {
-    Appended {
-        seq: u64,
-        drained: usize,
-    },
-    /// flock missing or timed out: caller spools (never drops).
-    Unavailable(String),
-}
-
-fn flock_program(checkins: &Path) -> PathBuf {
-    // Installer shim beside the fleet (macOS has no system flock),
-    // else PATH lookup. Mirrors update.sh.
-    let shim = sibling(checkins, "bin/flock");
-    if is_executable(&shim) {
-        shim
-    } else {
-        PathBuf::from("flock")
-    }
-}
-
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -614,85 +576,42 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Append under the shared flock by re-executing this binary as
-/// the hidden append child. Arguments are argv, never a shell.
+enum LockOutcome {
+    Appended {
+        seq: u64,
+        drained: usize,
+    },
+    /// Lock timed out or unavailable: caller spools (never drops).
+    Unavailable(String),
+}
+
+/// Append under the shared main lock (std `File::try_lock` on
+/// `.fleet-gif.lock`; see checkin module). `FLEET_LOCK_TIMEOUT`
+/// is seconds, checkin.sh parity; 0 means try once, then spool.
 fn append_locked(args: &CheckinArgs) -> CliResult<LockOutcome> {
     let timeout = std::env::var("FLEET_LOCK_TIMEOUT").unwrap_or_else(|_| "10".to_string());
-    if timeout.parse::<f64>().map(|t| t < 0.0).unwrap_or(true) {
-        return Err(format!("FLEET_LOCK_TIMEOUT: bad seconds {:?}", timeout).into());
+    let secs: f64 = match timeout.parse() {
+        Ok(t) if t >= 0.0 => t,
+        _ => {
+            return Err(format!("FLEET_LOCK_TIMEOUT: bad seconds {:?}", timeout).into());
+        }
+    };
+    match checkin::append_with_lock(
+        &args.file,
+        &args.agent,
+        &args.lane,
+        &args.status,
+        &args.note,
+        args.now,
+        Duration::from_secs_f64(secs),
+    ) {
+        Ok(checkin::LockedAppend::Appended(outcome)) => Ok(LockOutcome::Appended {
+            seq: outcome.seq,
+            drained: outcome.drained,
+        }),
+        Ok(checkin::LockedAppend::Unavailable(why)) => Ok(LockOutcome::Unavailable(why)),
+        Err(e) => Err(CliError::new(e, 4)),
     }
-    let self_exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate own binary for flock re-exec: {}", e))?;
-    let lock = checkin::lock_path(&args.file);
-    let child_args: Vec<String> = vec![
-        "__checkin-append".into(),
-        "--file".into(),
-        args.file.to_string_lossy().into_owned(),
-        "--now".into(),
-        args.now.to_string(),
-        "--no-render".into(),
-        "--".into(),
-        args.agent.clone(),
-        args.lane.clone(),
-        args.status.clone(),
-        args.note.clone(),
-    ];
-    // GNU flock supports --conflict-exit-code; the installer shim
-    // may not. Try with it, fall back without (child never exits 1,
-    // so exit 1 then unambiguously means lock conflict).
-    for conflict_flag in [true, false] {
-        let mut cmd = std::process::Command::new(flock_program(&args.file));
-        cmd.arg("-w").arg(&timeout);
-        if conflict_flag {
-            cmd.args(["--conflict-exit-code", "3"]);
-        }
-        cmd.arg(&lock).arg(&self_exe).args(&child_args);
-        let output = match cmd.output() {
-            Ok(output) => output,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LockOutcome::Unavailable("flock not found".to_string()));
-            }
-            Err(e) => return Err(format!("cannot run flock: {}", e).into()),
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if output.status.success() {
-            let mut seq = None;
-            let mut drained = 0usize;
-            for part in stdout.split_whitespace() {
-                if let Some(v) = part.strip_prefix("seq=") {
-                    seq = v.parse::<u64>().ok();
-                }
-                if let Some(v) = part.strip_prefix("drained=") {
-                    drained = v.parse::<usize>().unwrap_or(0);
-                }
-            }
-            return match seq {
-                Some(seq) => Ok(LockOutcome::Appended { seq, drained }),
-                None => Err(CliError::new(
-                    format!("append child gave no seq (stdout {:?})", stdout.trim()),
-                    4,
-                )),
-            };
-        }
-        let code = output.status.code().unwrap_or(-1);
-        if conflict_flag
-            && (stderr.contains("conflict-exit-code") || stderr.contains("unrecognized"))
-        {
-            continue; // shim without the flag: retry plain
-        }
-        if code == 3 || (!conflict_flag && code == 1) {
-            return Ok(LockOutcome::Unavailable(format!(
-                "lock timeout after {}s",
-                timeout
-            )));
-        }
-        return Err(CliError::new(
-            format!("checkin append failed (exit {}): {}", code, stderr.trim()),
-            4,
-        ));
-    }
-    unreachable!("flock loop returns on both iterations")
 }
 
 fn run_checkin(args: CheckinArgs) -> CliResult<()> {
@@ -743,7 +662,7 @@ fn run_checkin(args: CheckinArgs) -> CliResult<()> {
         .out
         .clone()
         .unwrap_or_else(|| sibling(&args.file, "fleet.gif"));
-    // Freshness-guarded render (K2): the append flock is already
+    // Freshness-guarded render (K2): the append lock is already
     // released, so a plain render could rename a stale GIF over a
     // concurrent check-in's newer one and bury its needs_human.
     let render_result = checkin::render_fresh(&args.file, &out, args.now, args.frames, true)
@@ -1188,8 +1107,6 @@ fn run() -> CliResult<()> {
             Some(args) => run_watch(args),
             None => Ok(()),
         },
-        // Hidden: append child under flock (see checkin module).
-        Some("__checkin-append") => run_append_child(&argv[1..]),
         Some("--help") | Some("-h") | Some("help") => {
             println!("{}", USAGE);
             Ok(())

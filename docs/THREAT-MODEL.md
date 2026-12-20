@@ -45,8 +45,8 @@ system.
   Webhook dedupe state uses an `O_EXCL` random temp (a pre-seeded
   symlink at a predictable temp name cannot redirect the write) and
   the send cycle holds a state flock, so concurrent webhook runs
-  cannot double-post or lose a state advance (POSIX; unlocked where
-  `fcntl` is absent, e.g. Windows).
+  cannot double-post or lose a state advance (`fcntl` flock on
+  POSIX, `msvcrt` byte-range lock on Windows).
 
 ### Commands (`commands.jsonl`, docs/COMMANDS.md)
 
@@ -132,13 +132,12 @@ system.
   dead-man switch (e.g. Healthchecks) if silence must page.
 - **Platform.** Linux and macOS are CI-tested (macOS via the
   installer's `flock` shim — the shim is ours, so its semantics are
-  part of the trusted surface there). Windows is partial and
-  CI-tested only for what is claimed: grid renderer + Rust core
-  render/test. Native Windows has no `flock` program (Rust check-in
-  spools instead of appending), no `stty` (live watch/`--keys`
-  unavailable, `--once` works), and no `fcntl` (shell/Python layer
-  and `sync.py` do not run; webhook state locking is absent). Full
-  product on Windows = WSL. See docs/INSTALL.md.
+  part of the trusted surface there). Windows is CI-tested for
+  what is claimed: grid renderer, Rust core (check-in appends and
+  drains via std `File::try_lock`/`LockFileEx`, no `flock` program
+  needed), and the Python modules (`msvcrt` lock shim). Still
+  POSIX-only there: the shell layer and live watch/`--keys`
+  (`stty`; `--once` works). See docs/INSTALL.md.
 
 ## Prior art
 

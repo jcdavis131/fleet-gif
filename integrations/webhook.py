@@ -24,7 +24,7 @@ advances only after a successful (2xx) send, or on a no-post transition;
 a failed send leaves it untouched so the next run retries. A real
 (--send) cycle holds an exclusive flock on ``<state>.lock`` across
 load/decide/send/save, so concurrent runs cannot double-post or lose
-a state advance (POSIX; where fcntl is absent the cycle is unlocked).
+a state advance (fcntl flock on POSIX, msvcrt lock on Windows).
 Payload text is budget-truncated: every text field stays under 3000
 characters (Slack block limit; Discord content/title/field limits are
 tighter and honoured too), dropping lanes into the "+N more" line
@@ -43,6 +43,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -62,8 +63,39 @@ _HOSTS = {"slack": {"hooks.slack.com"},
 _STATE_COLORS = {"ALERT": 0xD22323, "WARN": 0xF0D228, "OK": 0x22A046}
 try:
     import fcntl
-except ImportError:  # Windows: no flock; state cycle runs unlocked
-    fcntl = None
+except ImportError:  # Windows: no fcntl; msvcrt byte-range lock, flock shape
+    import msvcrt as _msvcrt
+
+    class _FcntlShim:
+        """flock(fd, op) over msvcrt.locking: locks byte 0 of the lock
+        file (overlaps the Rust core's whole-file LockFileEx, so the
+        writers still exclude each other). Contention raises
+        BlockingIOError, the same signal the POSIX call sites catch;
+        a blocking LOCK_EX retries until taken; LOCK_UN never raises
+        (closing the handle releases the lock regardless)."""
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & _FcntlShim.LOCK_UN:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return
+            while True:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as exc:
+                    if op & _FcntlShim.LOCK_NB:
+                        raise BlockingIOError(
+                            "lock held by another process") from exc
+                    time.sleep(0.02)
+
+    fcntl = _FcntlShim()
 
 _MAX_LANES = 10
 _MAX_NOTE = 120
@@ -279,10 +311,7 @@ def _state_lock(path):
     both observe "changed" and double-post, or interleave state
     writes. The lock file is opened O_NOFOLLOW where available: a
     pre-seeded symlink must not redirect locking onto another file.
-    Without fcntl (Windows) the cycle proceeds unlocked."""
-    if fcntl is None:
-        yield
-        return
+    Windows locks via msvcrt (see the fcntl shim at module top)."""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     lock_path = path + ".lock"

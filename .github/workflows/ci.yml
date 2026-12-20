@@ -53,16 +53,17 @@ jobs:
           python3 flowchart.py render examples/flowchart.spec.json /tmp/board.gif --mobile --reduced-motion --alt
           test -f /tmp/board.gif.alt.txt
   windows:
-    # Windows scope, honestly: the grid renderer (main.rs) and the Rust
-    # core are portable and are fully tested here. The POSIX shell layer
-    # (install.sh / checkin.sh / update.sh) and every Python module that
-    # imports fcntl at top level (micro, codec via micro, flowchart,
-    # command, arch_fleet) do NOT run natively on Windows, so their tests
-    # are excluded by design, not by failure. test_grid.py is the one
-    # Python test with no fcntl/POSIX dependency (Pillow + the built exe).
-    # The core's --keys hook degrades on Windows: no stty, so keys arrive
-    # line-buffered (Enter-terminated) instead of raw; the PTY test is
-    # cfg(unix) and compiles out. No continue-on-error: red means red.
+    # Windows scope, honestly (v0.4 parity): grid renderer, Rust core
+    # (check-in append/spool/drain via std File::try_lock = LockFileEx,
+    # no flock program), and the Python modules (fcntl flock on POSIX,
+    # msvcrt byte-range shim on Windows) are tested natively here.
+    # Still POSIX-only: the shell layer (install.sh / checkin.sh /
+    # update.sh / watch.sh) and live watch/--keys raw mode (no stty;
+    # watch --once works, PTY tests are cfg(unix)). Python tests with
+    # POSIX-only test code (symlink/chmod/sh stubs in test_command,
+    # test_sync, test_theme, test_integrations) stay on Linux/macOS;
+    # tests/test_windows_parity.py covers their modules' roundtrips
+    # cross-platform. No continue-on-error: red means red.
     runs-on: windows-latest
     defaults:
       run:
@@ -77,7 +78,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Pillow (pinned spec, same as install.sh)
         run: pip install 'Pillow>=10.1,<12'
-      - name: Rust core (zero deps)
+      - name: Rust core (zero deps; checkin append/spool/drain included)
         run: cargo test --manifest-path rust/Cargo.toml
       - name: Build grid renderer (zero crates) and render synthetic demo
         run: |
@@ -85,12 +86,24 @@ jobs:
           .\fleet-gif.exe examples/checkins.jsonl demo.gif 1797523500
           $head = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\demo.gif"), 0, 6)
           if ($head -ne 'GIF89a') { throw "grid demo is not GIF89a: $head" }
-      - name: Rust core demo smoke (synthetic fleet)
+      - name: Rust core demo + native check-in smoke (append, not spool)
         run: |
           cargo run --release --manifest-path rust/Cargo.toml -- --demo demo-core.gif
           $head = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\demo-core.gif"), 0, 6)
           if ($head -ne 'GIF89a') { throw "core demo is not GIF89a: $head" }
-      - name: Python subset (grid only; fcntl modules excluded, see above)
+          cargo run --release --manifest-path rust/Cargo.toml -- checkin ci-agent ingest working "windows append" --file ci-checkins.jsonl --now 1797523500
+          if (-not (Test-Path ci-checkins.jsonl)) { throw "windows checkin did not append" }
+          if (Test-Path ci-checkins.spool.jsonl) { throw "windows checkin spooled instead of appending" }
+          if (-not (Test-Path fleet.gif)) { throw "windows checkin did not render fleet.gif" }
+      - name: Python parity subset (imports, locking, mobile, flowchart)
         run: |
           $env:FLEET_GIF_BIN = "$PWD\fleet-gif.exe"
+          $env:FLEET_LANES = "$PWD\examples\micro-lanes.json"
+          python tests/test_windows_parity.py
           python tests/test_grid.py
+          python tests/test_micro.py
+          python tests/test_codec.py
+          python tests/test_flowchart.py
+          python tests/test_mobile_a11y.py
+          python flowchart.py render examples/flowchart.spec.json board.gif --mobile --width 360 --reduced-motion --alt
+          if (-not (Test-Path board.gif.alt.txt)) { throw "mobile board alt sidecar missing" }

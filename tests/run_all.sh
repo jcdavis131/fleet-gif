@@ -18,4 +18,9 @@ python3 tests/test_sync.py
 python3 tests/test_integrations.py
 python3 tests/test_stress.py
 python3 tests/test_dogfood.py
+python3 tests/test_cron_checkin.py
+python3 tests/test_proxy_hardening.py
+python3 tests/test_study_kit.py
+python3 tests/test_packaging_validate.py
+python3 tests/test_windows_parity.py
 echo "ALL PASS"

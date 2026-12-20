@@ -22,7 +22,8 @@ if [ "$1" = "--micro" ]; then
   _tmp=$(mktemp -p .); trap 'rm -f "$_tmp"' EXIT
   python3 - "$2" "${3:-agent}" > "$_tmp" <<'PY'
 import micro, sys
-d = micro.decode(sys.argv[1])
+try: d = micro.decode(sys.argv[1])
+except Exception as e: sys.exit("bad micro: %s" % e)
 note = d["metric"] or d["ask"] or "micro"
 if d["next"]: note += " next:" + d["next"]
 if d["ask"] and d["metric"]: note += " !" + d["ask"]
@@ -34,6 +35,7 @@ PY
   _note=$(tr '\0' '\n' < "$_tmp" | sed -n 4p)
   set -- "$_agent" "$_lane" "$_status" "$_note"
 fi
+[ $# -eq 4 ] || { echo "usage: checkin.sh agent lane status \"note\" (quote the note)" >&2; exit 2; }
 [ "$3" = needs-human ] && set -- "$1" "$2" needs_human "$4"
 case "$3" in
   working|done|blocked|needs_human|failed) ;;
@@ -47,48 +49,89 @@ case "$1$2" in
 esac
 [ ${#1} -le 64 ] && [ ${#2} -le 64 ] && [ ${#4} -le 1024 ] || { echo "field too long" >&2; exit 2; }
 case "$1$2" in *..*) echo "agent/lane: no .." >&2; exit 2 ;; esac
+# Note is one plain line: control chars (ESC/newline/BEL...) are a
+# terminal-injection vector for doctor/watch readers; tab is fine.
+# Shell catches ESC/newline/CR with no spawn; the append/spool
+# python below rejects the full C0/DEL set as backstop.
+_esc=$(printf '\033'); _cr=$(printf '\r')
+case "$4" in *"$_esc"*|*"$_cr"*|*"
+"*) echo "note: control characters not allowed (one plain line)" >&2; exit 2 ;; esac
 spool() {
   python3 - "$1" "$2" "$3" "$4" <<'PY'
 import json, os, sys, time
 try:
     import fcntl
-except ImportError:  # no flock(2) (Windows): append anyway, never drop
-    fcntl = None
+except ImportError:  # Windows python (Git Bash): msvcrt byte lock, flock shape
+    import msvcrt as _m
+    class _F:
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & 8:
+                try: _m.locking(raw, _m.LK_UNLCK, 1)
+                except OSError: pass
+                return
+            while True:
+                try: _m.locking(raw, _m.LK_NBLCK, 1); return
+                except OSError as e:
+                    if op & 4: raise BlockingIOError("lock held") from e
+                    time.sleep(0.02)
+    fcntl = _F()
+if any(ord(c)<32 and c!="\t" or ord(c)==127 for c in sys.argv[4]): print("note: control characters not allowed",file=sys.stderr); sys.exit(2)
 row = {"agent": sys.argv[1], "lane": sys.argv[2], "status": sys.argv[3],
        "note": sys.argv[4], "ts": int(time.time()), "spooled": True}
 # Spool lock serializes this append against a drainer's rename-aside;
 # without it a row can land in the renamed/removed inode and vanish.
 lfd = os.open("checkins.spool.lock", os.O_RDWR | os.O_CREAT, 0o644)
 try:
-    if fcntl is not None:
-        try: fcntl.flock(lfd, fcntl.LOCK_EX)
-        except OSError: pass  # lock unavailable: append anyway, never drop
+    try: fcntl.flock(lfd, fcntl.LOCK_EX)
+    except OSError: pass  # lock unavailable: append anyway, never drop
     fd = os.open("checkins.spool.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
-        os.write(fd, (json.dumps(row) + "\n").encode()); os.fsync(fd)
+        os.write(fd, (json.dumps(row,separators=(',',':')) + "\n").encode()); os.fsync(fd)
     finally:
         os.close(fd)
 finally:
     os.close(lfd)  # closing releases the spool flock
 PY
+  _rc=$?; [ $_rc -eq 0 ] || exit $_rc
   echo "spooled (lock unavailable): $3 $2 -> checkins.spool.jsonl; not dropped" >&2
   exit 3
 }
 command -v flock >/dev/null 2>&1 || spool "$1" "$2" "$3" "$4"
 exec 9>.fleet-gif.lock
+case "${FLEET_LOCK_TIMEOUT:-10}" in *[!0-9.]*|'') echo "bad FLEET_LOCK_TIMEOUT, using 10" >&2; FLEET_LOCK_TIMEOUT=10 ;; esac
 flock -w "${FLEET_LOCK_TIMEOUT:-10}" 9 || spool "$1" "$2" "$3" "$4"
 python3 - "$1" "$2" "$3" "$4" <<'PY'
 import glob, json, os, sys, time
 try:
     import fcntl
-except ImportError:
-    fcntl = None
+except ImportError:  # Windows python (Git Bash): msvcrt byte lock, flock shape
+    import msvcrt as _m
+    class _F:
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & 8:
+                try: _m.locking(raw, _m.LK_UNLCK, 1)
+                except OSError: pass
+                return
+            while True:
+                try: _m.locking(raw, _m.LK_NBLCK, 1); return
+                except OSError as e:
+                    if op & 4: raise BlockingIOError("lock held") from e
+                    time.sleep(0.02)
+    fcntl = _F()
 
+if any(ord(c)<32 and c!="\t" or ord(c)==127 for c in sys.argv[4]): print("note: control characters not allowed",file=sys.stderr); sys.exit(2)
 def spool_lock():
     fd = os.open("checkins.spool.lock", os.O_RDWR | os.O_CREAT, 0o644)
-    if fcntl is not None:
-        try: fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError: pass
+    try: fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError: pass
     return fd
 
 # We hold the main flock, so any pre-existing draining file is an
@@ -152,13 +195,31 @@ try:
                  "note": sys.argv[4], "ts": int(time.time())})
     seq = 0
     if os.path.exists("checkins.jsonl"):
-        for line in open("checkins.jsonl", errors="replace"):
-            try: seq = max(seq, int(json.loads(line).get("seq", 0)))
-            except Exception: pass
+        # Fast path: writers assign seq monotonically under the lock
+        # and the JSONL is never edited (SKILL.md), so the last
+        # row's seq is the max. Anything unparsable/seq-less in the
+        # tail falls back to the exact full scan below.
+        seq = None
+        try:
+            with open("checkins.jsonl", "rb") as fh:
+                fh.seek(0, 2); size = fh.tell()
+                fh.seek(max(0, size - 65536)); tail = fh.read().decode("utf-8", "replace")
+            for line in reversed(tail.splitlines()):
+                if line.strip():
+                    v = json.loads(line).get("seq")
+                    if type(v) is int and 0 <= v <= 2**53 - 1: seq = v
+                    break
+        except Exception:
+            seq = None
+        if seq is None:
+            seq = 0
+            for line in open("checkins.jsonl", errors="replace"):
+                try: seq = max(seq, int(json.loads(line).get("seq", 0)))
+                except Exception: pass
     with open("checkins.jsonl", "a") as fh:
         for r in rows:
             seq += 1; r.pop("spooled", None); r["seq"] = seq
-            fh.write(json.dumps(r) + "\n")
+            fh.write(json.dumps(r,separators=(',',':')) + "\n")
         fh.flush(); os.fsync(fh.fileno())
 except BaseException:
     # Append failed: put drained rows back under the spool lock
@@ -178,12 +239,13 @@ except BaseException:
 for aside in asides:
     if os.path.exists(aside): os.remove(aside)
 PY
-if [ "$FLEET_DEFER_RENDER" = 1 ]; then echo "deferred $1/$2 $3"; exit 0; fi
+if [ "$FLEET_DEFER_RENDER" = 1 ]; then [ "$FLEET_QUIET" = 1 ] || echo "deferred $1/$2 $3"; exit 0; fi
 RUSTC=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")
 [ -x ./fleet-gif ] && [ ./fleet-gif -nt main.rs ] || "$RUSTC" -O -o fleet-gif main.rs
 if [ "$MICRO" = "1" ]; then python3 micro.py enc 0 "$3" "$2"; fi
 if [ "$ARCH" = "1" ]; then exec python3 arch_fleet.py render; fi
-if ! ./fleet-gif append checkins.jsonl fleet.gif "$1" "$2"; then
+if [ "$FLEET_QUIET" = 1 ]; then _render() { ./fleet-gif append checkins.jsonl fleet.gif "$1" "$2" >/dev/null; }; else _render() { ./fleet-gif append checkins.jsonl fleet.gif "$1" "$2"; }; fi
+if ! _render "$1" "$2"; then
   printf '%s %s %s\n' "$(date +%s)" "$1" "$2" >> .render-spool
   echo "render failed; row saved, debt in .render-spool; run ./update.sh" >&2
   exit 4

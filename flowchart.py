@@ -28,7 +28,42 @@ sidecar; explicit flags beat env). Alt sidecars: <out>.alt.txt/.alt.json
 See docs/ACCESSIBILITY.md.
 State sidecar: <out.gif>.state.json (latest status/metric per wire).
 """
-import fcntl, json, os, re, struct, sys, time
+import json, os, re, struct, sys, time
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; msvcrt byte-range lock, flock shape
+    import msvcrt as _msvcrt
+
+    class _FcntlShim:
+        """flock(fd, op) over msvcrt.locking: locks byte 0 of the lock
+        file (overlaps the Rust core's whole-file LockFileEx, so the
+        writers still exclude each other). Contention raises
+        BlockingIOError, the same signal the POSIX call sites catch;
+        a blocking LOCK_EX retries until taken; LOCK_UN never raises
+        (closing the handle releases the lock regardless)."""
+        LOCK_EX, LOCK_NB, LOCK_UN = 2, 4, 8
+
+        @staticmethod
+        def flock(fd, op):
+            raw = fd.fileno() if hasattr(fd, "fileno") else fd
+            os.lseek(raw, 0, os.SEEK_SET)
+            if op & _FcntlShim.LOCK_UN:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return
+            while True:
+                try:
+                    _msvcrt.locking(raw, _msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as exc:
+                    if op & _FcntlShim.LOCK_NB:
+                        raise BlockingIOError(
+                            "lock held by another process") from exc
+                    time.sleep(0.02)
+
+    fcntl = _FcntlShim()
 from PIL import Image, ImageDraw, ImageFont
 from PIL.PngImagePlugin import PngInfo
 import theme as _theme
@@ -196,10 +231,13 @@ TRIAGE_ORDER = ("needs_human", "failed", "blocked", "working", "done")
 TRIAGE_LABELS = {"needs_human": "!NEEDS", "failed": "FAILED", "blocked": "BLOCKED",
                  "working": "WORKING", "done": "DONE"}
 MOBILE_MIN_W, MOBILE_MAX_W, MOBILE_DEFAULT_W = 280, 480, 400
-MOBILE_MARGIN, MOBILE_CELL_H, MOBILE_GAP = 12, 76, 8
-MOBILE_STAGE_H, MOBILE_FOOTER_H = 28, 40
+MOBILE_MARGIN, MOBILE_CELL_H, MOBILE_GAP = 12, 80, 8
+MOBILE_STAGE_H, MOBILE_FOOTER_H = 28, 46
+# Legibility floor at <=480px: no mobile text under 13px, bar/wire
+# bold 14 (v0.4; was bar/wire 13, stamp/legend 12).
 MOBILE_FONTS = {"title": 18, "triage": 16, "stage": 15, "component": 17,
-                "metric": 15, "bar": 13, "wire": 13, "stamp": 12}
+                "metric": 15, "bar": 14, "wire": 14, "stamp": 13,
+                "legend": 13}
 
 
 def _check_mobile_width(width):
@@ -211,6 +249,14 @@ def _check_mobile_width(width):
                          f"{MOBILE_MIN_W}..{MOBILE_MAX_W}px (fail-visible, not shrunk text)")
     return width
 
+
+
+def _mobile_cell_h(w):
+    """Narrow boards (<=340px) get a taller 4-line cell: component /
+    metric / bar / wire each full-width, so neither the metric nor
+    the gate text truncates to fit the status word (at 280px the
+    3-line cell cut "staged" and "license decision" alike)."""
+    return 104 if w <= 340 else MOBILE_CELL_H
 
 def _env_flag(name):
     v = os.environ.get(name)
@@ -444,7 +490,7 @@ def _mobile_header(spec, w):
     triage = triage_counts(spec)
     max_w = w - 2 * MOBILE_MARGIN
     title_lines = _wrap(d, spec.get("title", "NO DATA"),
-                        font(MOBILE_FONTS["title"], True), max_w, max_lines=2)
+                        font(MOBILE_FONTS["title"], True), max_w, max_lines=3)  # narrow titles wrap, not truncate
     triage_lines = _pack(d, [f"{TRIAGE_LABELS[s]} {triage[s]}" for s in TRIAGE_ORDER],
                          font(MOBILE_FONTS["triage"], True), max_w)
     header_h = 8 + len(title_lines) * 22 + 4 + len(triage_lines) * 20 + 4 + 16 + 8 + 4
@@ -462,7 +508,7 @@ def layout_mobile(spec, width=None):
         y += MOBILE_STAGE_H
         for c in cells:
             pos[c["wire"]] = (MOBILE_MARGIN, y)
-            y += MOBILE_CELL_H + MOBILE_GAP
+            y += _mobile_cell_h(w) + MOBILE_GAP
     return w, y + MOBILE_FOOTER_H, pos
 
 
@@ -470,7 +516,7 @@ def _geometry(spec, mobile, width):
     if mobile:
         w, h, pos = layout_mobile(spec, width)
         return {"w": w, "h": h, "pos": pos, "cell_w": w - 2 * MOBILE_MARGIN,
-                "cell_h": MOBILE_CELL_H,
+                "cell_h": _mobile_cell_h(w),
                 "header_h": _mobile_header(spec, w)["header_h"]}
     w, h, pos = layout(spec)
     return {"w": w, "h": h, "pos": pos, "cell_w": CELL_W, "cell_h": CELL_H,
@@ -525,17 +571,26 @@ def draw_cell(d, x, y, c, cell_w=None, cell_h=None, large=False):
         mark = 32
     if large:  # mobile: large text, full status word, pixel-fitted (no overlap)
         f_comp, f_met = font(MOBILE_FONTS["component"], True), font(MOBILE_FONTS["metric"], True)
-        f_bar, f_wire = font(MOBILE_FONTS["bar"]), font(MOBILE_FONTS["wire"], True)
+        f_bar, f_wire = font(MOBILE_FONTS["bar"], True), font(MOBILE_FONTS["wire"], True)
         wire = _fit_wire(d, THEME['glyphs'].get(c['status'], '?'), c['wire'],
                          c['status'].upper(), f_wire, cw - 20)
         wire_w = d.textlength(wire, font=f_wire)
         d.text((x + 10, y + 6), _fit(d, _clean_text(c["component"]), f_comp, cw - 20 - mark),
                font=f_comp, fill=ink)
-        d.text((x + 10, y + 30), _fit(d, _clean_text(c.get("metric", "") or ""), f_met, cw - 20),
-               font=f_met, fill=ink)
-        d.text((x + 10, y + 53), _fit(d, _clean_text(c.get("bar", "") or ""), f_bar, cw - 28 - wire_w),
-               font=f_bar, fill=ink)
-        d.text((x + cw - 10 - wire_w, y + 53), wire, font=f_wire, fill=ink)
+        if ch >= 100:  # narrow board: 4 full-width lines, no truncation
+            d.text((x + 10, y + 31), _fit(d, _clean_text(c.get("metric", "") or ""), f_met, cw - 20),
+                   font=f_met, fill=ink)
+            d.text((x + 10, y + 54), _fit(d, _clean_text(c.get("bar", "") or ""), f_bar, cw - 20),
+                   font=f_bar, fill=ink)
+            d.text((x + 10, y + 78), wire, font=f_wire, fill=ink)
+        else:
+            # Wire/status rides the metric line so the bar (the gate
+            # text) gets the full cell width.
+            d.text((x + 10, y + 31), _fit(d, _clean_text(c.get("metric", "") or ""), f_met, cw - 28 - wire_w),
+                   font=f_met, fill=ink)
+            d.text((x + cw - 10 - wire_w, y + 33), wire, font=f_wire, fill=ink)
+            d.text((x + 10, y + 56), _fit(d, _clean_text(c.get("bar", "") or ""), f_bar, cw - 20),
+                   font=f_bar, fill=ink)
     else:
         f_wire = font(10, True)
         wire = _fit_wire(d, THEME['glyphs'].get(c['status'], '?'), c['wire'],
@@ -689,20 +744,20 @@ def render_base(spec, mobile=False, width=None):
         for stage, cells in rows:
             d.text((MOBILE_MARGIN, y + 4), _fit(d, _clean_text(stage), font(MOBILE_FONTS["stage"], True),
                                                 cell_w), font=font(MOBILE_FONTS["stage"], True),
-                   fill=MUTED)
+                   fill=INK)  # stage words at ink contrast, not muted
             d.line([MOBILE_MARGIN, y + MOBILE_STAGE_H - 3, w - MOBILE_MARGIN,
-                    y + MOBILE_STAGE_H - 3], fill=ARROW, width=1)
+                    y + MOBILE_STAGE_H - 3], fill=ARROW, width=2)
             y += MOBILE_STAGE_H
             for i, c in enumerate(cells):
-                draw_cell(d, MOBILE_MARGIN, y, c, cell_w, MOBILE_CELL_H, large=True)
+                draw_cell(d, MOBILE_MARGIN, y, c, cell_w, _mobile_cell_h(w), large=True)
                 if i + 1 < len(cells):  # vertical flow arrow in the gap
-                    cx, ay = w // 2, y + MOBILE_CELL_H + 1
+                    cx, ay = w // 2, y + _mobile_cell_h(w) + 1
                     d.polygon([(cx - 5, ay), (cx + 5, ay),
                                (cx, ay + MOBILE_GAP - 1)], fill=ARROW)
-                y += MOBILE_CELL_H + MOBILE_GAP
+                y += _mobile_cell_h(w) + MOBILE_GAP
         legend = " ".join(f"{THEME['glyphs'].get(s,'?')}={s}" for s in TRIAGE_ORDER)
-        for j, line in enumerate(_pack(d, legend.split(), font(12), cell_w)):
-            d.text((MOBILE_MARGIN, y + 2 + j * 16), line, font=font(12), fill=MUTED)
+        for j, line in enumerate(_pack(d, legend.split(), font(MOBILE_FONTS["legend"], True), cell_w)):
+            d.text((MOBILE_MARGIN, y + 2 + j * 18), line, font=font(MOBILE_FONTS["legend"], True), fill=INK)
         return img, counts
     w, h, pos = layout(spec)
     img = Image.new("RGB", (w, h), BG)

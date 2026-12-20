@@ -155,7 +155,7 @@
     </tr>
     <tr>
       <td>Windows native</td>
-      <td>Partial: grid + Rust core render CI-tested; no native <code>flock</code>/<code>stty</code>, so Rust check-in spools instead of appending and live watch/<code>--keys</code> are unavailable (<code>--once</code> works); shell/Python layer unsupported (use WSL for the full product)</td>
+      <td>Grid + Rust core (native check-in append/spool/drain via std locking) + Python modules CI-tested; shell layer and live watch/<code>--keys</code> stay POSIX (<code>--once</code> works; use WSL for the shell layer)</td>
       <td><code>rustc -O -o fleet-gif.exe main.rs</code></td>
     </tr>
   </table>

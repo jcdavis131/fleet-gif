@@ -3,6 +3,10 @@
 How fleet-gif reaches users, what is ready, and what still needs the
 owner's accounts/word. Nothing in this directory has been published.
 User-facing instructions: [docs/INSTALL.md](../docs/INSTALL.md).
+Dry-run validation (offline, publishes nothing):
+`python3 packaging/validate.py --version v0.4.0` — exit 2 =
+BLOCKED-OWNER with 0 defects is the ready-to-tap signal.
+Exact owner commands: [OWNER-ONE-TAP.md](OWNER-ONE-TAP.md).
 
 | channel | status | artifact |
 |---|---|---|
@@ -10,7 +14,7 @@ User-facing instructions: [docs/INSTALL.md](../docs/INSTALL.md).
 | `cargo install --git … fleet-gif-core` / `--path rust` | **works today** | `rust/` |
 | crates.io `fleet-gif-core` | prepared, **not published** | [CRATES-IO.md](CRATES-IO.md) |
 | Homebrew (own tap) | template, **not published** | [homebrew/fleet-gif.rb](homebrew/fleet-gif.rb) |
-| Windows native | grid + Rust core CI-tested; shell/Python layer unsupported | [docs/INSTALL.md](../docs/INSTALL.md) |
+| Windows native | grid + Rust core (check-in append/spool/drain) + Python modules CI-tested; shell layer POSIX | [docs/INSTALL.md](../docs/INSTALL.md) |
 
 ## crates.io
 

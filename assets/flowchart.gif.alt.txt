@@ -1,5 +1,5 @@
 EXAMPLE PIPELINE architecture flowchart (synthetic)
-Triage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T15:24:11Z.
+Triage: !NEEDS 1, FAILED 1, BLOCKED 1, WORKING 5, DONE 5. Health: alert. As of 2026-12-20T17:58:03Z.
 Needs attention first:
 - Repo readiness [pub] needs_human: staged; license decision (stage PUBLISH)
 - Predict lane [prd] failed: greedy; dead end (example) (stage PUBLISH)

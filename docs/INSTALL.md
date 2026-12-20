@@ -96,44 +96,42 @@ Uninstall: `cargo uninstall fleet-gif-core`.
 
 ## Windows
 
-Honest status: **partial, CI-tested for what is claimed.**
+Honest status: **native for the Rust core + Python modules,
+CI-tested for what is claimed; shell layer stays POSIX.**
 
 Works natively (proven by the `windows` CI job on `windows-latest`):
 
 - Grid renderer: `rustc -O -o fleet-gif.exe main.rs`, then
   `.\fleet-gif.exe checkins.jsonl fleet.gif`.
 - Rust core: `cargo test --manifest-path rust/Cargo.toml`,
-  `cargo install --git … fleet-gif-core`, `fleet-gif-core --demo …`.
-- `tests/test_grid.py` (Pillow + the built exe).
+  `cargo install --git … fleet-gif-core`, `fleet-gif-core --demo …`,
+  and **`fleet-gif-core checkin` appends, drains the spool, and
+  renders** — locking is std `File::try_lock` (`LockFileEx` on
+  Windows, `flock(2)` on Unix, same `.fleet-gif.lock` file either
+  way), so no `flock` program is needed. Spooling (exit 3) now
+  means only "lock timed out", exactly as on POSIX. Core floor:
+  rustc ≥ 1.89 (`File::try_lock`); the grid renderer still builds
+  on rustc ≥ 1.70.
+- Python modules: `flowchart.py`, `arch_fleet.py`, `micro.py`,
+  `codec.py`, `command.py`, `sync.py`, `integrations/webhook.py`
+  import and lock natively (`fcntl` flock on POSIX, `msvcrt`
+  byte-range lock on Windows — byte 0 of the lock file, which
+  overlaps the Rust core's whole-file lock, so writers still
+  exclude each other). CI runs `tests/test_windows_parity.py`
+  (imports, cross-process lock contention, command/sync/flowchart/
+  webhook roundtrips) plus grid/micro/codec/flowchart/mobile tests.
+  Directory fsync is best-effort on Windows (no directory handles);
+  the files themselves are fsynced.
 
 Does **not** work natively today:
 
 - `install.sh` / `checkin.sh` / `update.sh` / `watch.sh` — POSIX
-  shell + `flock`.
-- `fleet-gif-core checkin` append — the Rust core locks by
-  re-executing under the `flock` program, which Windows does not
-  ship. Without it the row **spools** (exit 3, never dropped) instead
-  of appending, so native Windows has no working check-in append
-  today; do not read "Rust core CI-tested on Windows" as "check-ins
-  work on Windows".
+  shell. Use the Rust core check-in above, or WSL/Git Bash for the
+  shell layer (Git Bash combination untested).
 - Live `fleet-gif-core watch` and `--keys` raw terminal mode — both
   need `stty`, absent on Windows. `watch --once` (one plain frame)
   works; live key polling does not, and `--keys` keys arrive
   line-buffered (type the key, press Enter). Rendering is unaffected.
-- `micro.py`, `codec.py`, `flowchart.py`, `command.py`,
-  `arch_fleet.py`, `sync.py` — they import `fcntl` at top level,
-  which does not exist on Windows.
-- Webhook dedupe locking — `integrations/webhook.py` itself is
-  stdlib Python and runs, but its state flock needs `fcntl`; on
-  Windows the send cycle is unlocked, so concurrent runs can
-  double-post. Run one at a time.
-
-For the full product on Windows, use WSL (the Linux install above,
-unchanged) or Git Bash for the shell layer at your own risk — that
-combination is untested. If native Windows check-ins matter to you,
-the fix is a locking port (`msvcrt.locking` / `portalocker`-style)
-behind the `fcntl` imports; it is not done, and this page will say so
-until CI proves it.
 
 ## Verify any install (30 seconds)
 

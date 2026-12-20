@@ -50,7 +50,10 @@ row 3:  W  W  W  D25   ← 25 done lanes, one collapsed cell
    is 10 px tall. Real fleet GIFs are native size. Gallery renders are
    2× (404×212) for the same reason.
 4. **Flowchart hero, same theme.** `assets/flowchart.gif` re-rendered
-   mobile 400 px in `hero` (muted done/working, exceptions unchanged)
+   mobile 400 px in `hero` (muted done/working, exceptions unchanged;
+   v0.4 mobile legibility: bar/wire bold 14, stamp/legend 13 bold,
+   stage/legend at ink contrast, 3-line title wrap, ≤340px 4-line
+   cells — 400×1430, 45,795 B)
    with `--alt` sidecars (`flowchart.gif.alt.txt/.json`). Its layout
    is stage-ordered, so exceptions still sit in their stage rows —
    the header (`!NEEDS 1 FAILED 1 BLOCKED 1 WORKING 5 DONE 5 · ALERT`)

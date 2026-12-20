@@ -38,7 +38,7 @@ cargo run -- watch ../examples/checkins.jsonl --once --now 1797523420
 | `gif` | GIF89a encode (looping, delta frames, disposal=1; `try_encode_animation` errors instead of panicking/truncating past u16) / decode (extensions, local tables, interlace, disposal 1/2/3 compositing, transparency; allocation-capped) |
 | `renderer` | Fleet → indexed canvas → animated GIF; status = shape + glyph + color, never color alone; folds past 64 lanes into summary cells |
 | `hook` | Opt-in terminal-stdin keyboard state machine + terminal restore guard (incl. polling raw mode for watch) |
-| `checkin` | Write side: name/status/note validation, JSON row escaping, monotonic-seq append + spool drain (caller holds flock) |
+| `checkin` | Write side: name/status/note validation, JSON row escaping, monotonic-seq append + spool drain (std `File::try_lock`) |
 | `watch` | Live TUI state + frame: exception focus, ack-confirm/assign-prompt modes, sanitized rendering, file-stamp polling, command.sh argv plans |
 
 ## Ingest contract (fail-visible)
@@ -184,15 +184,17 @@ fleet-gif-core [checkins.jsonl] [out.gif] [now_epoch]   # legacy render, unchang
 - **`checkin`** is `checkin.sh`'s loop in Rust: validate
   agent/lane/status/note (name rule is command.py's stricter one),
   append one row with monotonic `seq` under the **same
-  `.fleet-gif.lock` flock** — by re-executing itself under the
-  system `flock` (or the installer `bin/flock` shim beside the
-  fleet), argv only, never a shell — fsync file + directory, drain
+  `.fleet-gif.lock` lock file** `checkin.sh` flocks — std
+  `File::try_lock` (`flock(2)` on Unix, so shell and Rust writers
+  exclude each other; `LockFileEx` on Windows, so native Windows
+  appends with no `flock` program; rustc ≥ 1.89 for the core) —
+  fsync file + directory, drain
   `checkins.spool.jsonl` first in spool order (corrupt spool row →
   visible `error/spool` failed row), then full-render the sibling
   `fleet.gif`. Lock unavailable/timeout (`FLEET_LOCK_TIMEOUT`,
   default 10s) spools the row and exits **3** — never dropped.
   Spool append and drain rename-aside serialize on the same
-  `checkins.spool.lock` flock checkin.sh uses (D1 fix,
+  `checkins.spool.lock` lock checkin.sh uses (D1 fix,
   docs/STRESS.md), so shell and Rust writers cannot lose each
   other's spooled rows. A poison spool row (bare `123`, empty
   agent, duplicate keys, bool/float `ts`, invalid UTF-8) drains
@@ -201,7 +203,7 @@ fleet-gif-core [checkins.jsonl] [out.gif] [now_epoch]   # legacy render, unchang
   and `checkin.sh` rejects an empty agent/lane up front.
   The post-append render is freshness-guarded (K2): rendered
   unlocked, renamed only if the input still matches the rendered
-  snapshot under the flock, re-rendered fresh on a change, with
+  snapshot under the lock, re-rendered fresh on a change, with
   a final render-under-lock fallback. An unlocked render must
   never rename a stale GIF over a concurrent check-in's newer
   one and bury its `needs_human`; `watch`'s sibling-GIF render
@@ -230,7 +232,7 @@ micro/theme tools. "Parity" means same semantics, not same bytes.
 | Unknown status | kept as lane, counts failed, no `E` | error row synthesized, counts failed **and** `E` | counts differ in `E` |
 | Malformed row | counted `E`, no lane | error lane + `E` (also counts `F`) | counts differ in `F` |
 | Latest-wins | seq authority, else ts/line | seq authority, else ts | parity (bad seq: Rust malformed, grid coerces 0) |
-| Check-in append: lock/seq/fsync/spool/drain | yes (flock re-exec) | yes (checkin.sh) | parity; name rule stricter in Rust |
+| Check-in append: lock/seq/fsync/spool/drain | yes (std `File::try_lock`, all platforms) | yes (checkin.sh, POSIX shell) | parity; name rule stricter in Rust |
 | Check-in render | full render every time, frame 0 always current | micro-append when triage unchanged, else compact | Rust simpler, more bytes; no append debt model beyond `.render-spool` |
 | Display cap + folding | 64 cells, most-urgent individual + per-status summaries | 60 cells, exception-first weighted quota, done collapse >24, newest exception guaranteed individual | **gap**: >64 exceptions can fold in Rust GIF (watch shows all) |
 | Layout | adaptive cards/flowchart/clustered/heatmap | fixed grid geometry (theme-tunable) | different by design |
@@ -264,7 +266,8 @@ lanes with bounded canvas, decoder min-code/allocation guards,
 forced modes/selection, fleet-silence tiers, seq-authority ingest,
 checkin validation/row roundtrip/spool drain, CLI render/checkin/
 watch-once end-to-end, concurrent check-ins (8 processes, seqs
-1..8 unique under flock), lock-timeout spool (exit 3) then drain,
+1..8 unique under the main lock), lock-timeout spool (exit 3) then drain —
+  both now run on Windows CI too, not `cfg(unix)`,
 watch exception focus + ack-confirm/assign-prompt state machine,
 watch frame sanitization (no escape injection), command argv
 plans, file-stamp change detection, terminal-guard panic-unwind

@@ -1,0 +1,2 @@
+participant_id,trial,scenario,condition,arm,q1_needs_human,q2_urgent,q3_count_bucket,q4_state,confidence,excluded,notes
+P01,1,mixed150,static,naive,,,,,,0,

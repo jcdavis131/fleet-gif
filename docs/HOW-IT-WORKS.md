@@ -163,9 +163,10 @@ python3 flowchart.py render spec.json board.gif --reduced-motion --alt
 ```
 
 The shipped hero `assets/flowchart.gif` is the mobile render of
-`examples/flowchart.spec.json` (400×1372, ~40.7 KB, synthetic): the
+`examples/flowchart.spec.json` (400×1430, ~44.7 KB, synthetic): the
 840-px desktop board scales to ~6 px text on a phone, so the hero
-ships at phone width with 13–18 px text instead. Alt text for it:
+ships at phone width with 13–18 px text instead (no mobile text
+under 13px; narrow ≤340px boards get taller 4-line cells). Alt text for it:
 "EXAMPLE PIPELINE architecture flowchart (synthetic), mobile board:
 triage header — 1 needs-human, 1 failed, 1 blocked, 5 working,
 5 done, health alert; stages SOURCE, CURATE, PUBLISH, SESSIONS,

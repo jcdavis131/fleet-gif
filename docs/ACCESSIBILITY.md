@@ -25,9 +25,16 @@ arch_fleet.render(["board.gif"], mobile=True)
 ```
 
 - Font sizes (px): title 18 bold, triage 16 bold, stage 15 bold,
-  component 17 bold, metric 15 bold, bar/wire 13, stamp 12 bold.
+  component 17 bold, metric 15 bold, bar/wire 14 bold, stamp/legend
+  13 bold — no mobile text under 13px. Stage and legend words render
+  in theme ink (not muted); ink-on-fill contrast is ≥4.5 in every
+  preset (asserted in `tests/test_mobile_a11y.py`).
+- Narrow boards (≤340px) use taller 4-line cells (component /
+  metric / bar / wire, each full-width) so metric and gate text
+  never truncate to fit the status word; wider boards keep 3 lines
+  with wire/status riding the metric line and the bar full-width.
 - The triage header wraps instead of abbreviating: title wraps to at most
-  two lines, then full-word counts (`!NEEDS 1  FAILED 1  BLOCKED 1` /
+  three lines, then full-word counts (`!NEEDS 1  FAILED 1  BLOCKED 1` /
   `WORKING 5  DONE 5`, packed to fit), then `as of HH:MMZ - ALERT|WARN|OK`
   (plus `STALE/ERROR` when true). Header height grows with the lines, so
   title and counts can never overlap. All five counts always show,

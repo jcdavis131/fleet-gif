@@ -17,7 +17,7 @@ collapse to one muted cell. Red header = act now.*
 > nearest-neighbour for README legibility (native render 202×106;
 > upscaling adds no information — real fleet GIFs are native size).
 > `assets/flowchart.gif` is the synthetic `examples/flowchart.spec.json`
-> board, mobile 400 px, 42,843 B, with alt-text sidecars
+> board, mobile 400 px, 45,795 B, with alt-text sidecars
 > (`assets/flowchart.gif.alt.txt`). Real fleets generate their own
 > from real check-ins. Design notes: [docs/VISUAL.md](docs/VISUAL.md).
 
@@ -87,6 +87,33 @@ glanceable image:
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## What's new in v0.4 (unreleased)
+
+- **Windows spool/flock parity**: `fleet-gif-core checkin` now locks
+  with std `File::try_lock` (`flock(2)` on Unix — same lock file as
+  `checkin.sh`, so writers still exclude each other — and
+  `LockFileEx` on Windows) instead of re-executing under the `flock`
+  program. Native Windows check-ins append, drain the spool, and
+  render; spooling is back to meaning only "lock timed out". The
+  Python modules (`flowchart`, `arch_fleet`, `micro`, `command`,
+  `sync`, webhook) lock via `fcntl` on POSIX and an `msvcrt`
+  byte-range shim on Windows, so they import and run natively too.
+  Windows CI now runs the Rust suite (check-in append/concurrent/
+  spool-drain included) plus `tests/test_windows_parity.py`, grid,
+  micro/codec, flowchart, and mobile/a11y tests. Still POSIX-only:
+  the shell layer (`install.sh`/`checkin.sh`/`update.sh`) and live
+  `watch`/`--keys` raw mode (`stty`); `watch --once` works. Rust
+  core floor is now rustc 1.89 (`File::try_lock`); the standalone
+  grid renderer still builds on 1.70. See
+  [docs/INSTALL.md](docs/INSTALL.md) Windows section.
+- **Mobile legibility (≤480px)**: no mobile text under 13px
+  (bar/wire bold 14, stamp/legend 13 bold), stage/legend words at
+  full ink contrast, titles wrap to three lines instead of
+  truncating, and narrow boards (≤340px) get taller 4-line cells
+  so metric and gate text never truncate to fit the status word.
+  Ink-on-fill contrast ≥4.5 in every preset, asserted in
+  `tests/test_mobile_a11y.py`.
+
 ## What's new in v0.3
 
 - **Watch** (`./watch.sh`): live terminal triage — same header,
@@ -95,14 +122,14 @@ glanceable image:
   for scripts. No daemon; polls the JSONL while focused.
   See [docs/WATCH.md](docs/WATCH.md).
 - **Rust check-in**: `fleet-gif-core checkin` reaches parity with
-  `checkin.sh` (validate, flock, monotonic seq, spool + drain,
-  render) in the zero-dependency core — on POSIX. It is **not** a
-  native-Windows check-in path today: locking re-executes under the
-  `flock` program, which Windows does not ship, so a native Windows
-  check-in spools instead of appending (never dropped, never
-  appended). Likewise live `watch`/`--keys` need `stty`, absent on
-  Windows (`watch --once` works). See [docs/RUST-CORE.md](docs/RUST-CORE.md)
-  and the Windows section of [docs/INSTALL.md](docs/INSTALL.md).
+  `checkin.sh` (validate, lock, monotonic seq, spool + drain,
+  render) in the zero-dependency core. (v0.3 locked by re-executing
+  under the `flock` program, so native Windows spooled instead of
+  appending; v0.4 locks via std `File::try_lock` and Windows
+  appends — see above.) Live `watch`/`--keys` still need `stty`,
+  absent on Windows (`watch --once` works). See
+  [docs/RUST-CORE.md](docs/RUST-CORE.md) and the Windows section of
+  [docs/INSTALL.md](docs/INSTALL.md).
 - **Spool race fixed (D1)**: spool append and drain now serialize
   on a dedicated spool flock in both `checkin.sh` and the Rust
   core; a 48-job spool-forcing burst loses zero rows, including
@@ -126,11 +153,9 @@ glanceable image:
   Honest append range corrected to +357–554 B (D2).
 - **Install, honestly**: clone + `./install.sh` (macOS/Linux) is
   live today; Homebrew tap and crates.io are prepared, **not
-  published yet**. Windows CI runs the grid renderer + Rust core
-  test suite only; the shell layer stays POSIX, and native Windows
-  has no `flock`/`stty`, so Rust check-in spools rather than appends
-  and live watch/`--keys` are unavailable there (`--once` works).
-  Full product on Windows = WSL. See [docs/INSTALL.md](docs/INSTALL.md).
+  published yet**. (v0.4: Windows CI also covers native check-in
+  append/spool/drain and the Python modules; the shell layer and
+  live watch/`--keys` stay POSIX — see above.)
 
 ## What's new in v0.2
 
@@ -162,10 +187,10 @@ glanceable image:
 ## Quickstart (60 seconds)
 
 Requirements: Linux + macOS CI-tested (macOS via the installer's
-`flock` shim). Windows CI covers the grid renderer + Rust core only;
-the POSIX shell layer (`install.sh`/`checkin.sh`) does not run
-natively on Windows, and neither do the `flock`-locked Rust check-in
-append (it spools) or `stty`-based live watch/`--keys` — see
+`flock` shim). Windows CI covers the grid renderer, Rust core
+(native check-in append/spool/drain included), and the Python
+modules; the POSIX shell layer (`install.sh`/`checkin.sh`) and
+`stty`-based live watch/`--keys` do not run natively on Windows — see
 [docs/INSTALL.md](docs/INSTALL.md) for
 exactly what installs where, including what is **not published yet**
 (Homebrew tap, crates.io). `rustc` (grid, zero crates), Python 3.8+; Pillow only for

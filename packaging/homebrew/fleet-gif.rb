@@ -1,6 +1,6 @@
 # Homebrew formula TEMPLATE for fleet-gif — not yet published to any tap.
 #
-# Status: prep only. The url/sha256 below are placeholders for the v0.3.0
+# Status: prep only. The url/sha256 below are placeholders for the v0.4.0
 # tag tarball; fill them in after tagging (see packaging/README.md for the
 # exact owner steps). This formula has NOT been run through
 # `brew audit` / `brew test` on a Mac yet — do that before announcing it.
@@ -20,9 +20,9 @@
 class FleetGif < Formula
   desc "Whole agent fleet in one tiny animated GIF; silence renders as a stall"
   homepage "https://github.com/jcdavis131/fleet-gif"
-  # TODO(owner): point at the real v0.3.0 tag tarball and fill sha256 with
+  # TODO(owner): point at the real v0.4.0 tag tarball and fill sha256 with
   #   curl -sL <url> | shasum -a 256
-  url "https://github.com/jcdavis131/fleet-gif/archive/refs/tags/v0.3.0.tar.gz"
+  url "https://github.com/jcdavis131/fleet-gif/archive/refs/tags/v0.4.0.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "Apache-2.0"
   head "https://github.com/jcdavis131/fleet-gif.git", branch: "main"
@@ -55,7 +55,7 @@ class FleetGif < Formula
     # runtime, not repo-only extras. The release tarball carries no
     # rust/target (gitignored build output), so "rust" is source only.
     (share/"fleet-gif").install Dir[
-      "main.rs", "checkin.sh", "update.sh", "install.sh",
+      "main.rs", "checkin.sh", "cron-checkin.sh", "update.sh", "install.sh",
       "command.py", "command.sh", "micro.py", "codec.py",
       "flowchart.py", "arch_fleet.py", "theme.py", "bench_tokens.py",
       "bench_stress.py", "sync.py", "watch.sh", "doctor.py", "action.yml",
