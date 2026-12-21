@@ -3,6 +3,7 @@
 //! Usage:
 //!   fleet-gif-core render [checkins.jsonl] [out.gif] [now_epoch]
 //!                  [--frames N] [--demo] [--keys] [--state FILE]
+//!   fleet-gif emit <agent> <lane> <status> <note> [--file fleet.jsonl] [--now EPOCH]  (atomic heartbeat, no render)
 //!   fleet-gif-core checkin <agent> <lane> <status> <note>
 //!                  [--file checkins.jsonl] [--out fleet.gif]
 //!                  [--now EPOCH] [--frames N] [--no-render]
@@ -45,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "\
 fleet-gif-core render [checkins.jsonl] [out.gif] [now_epoch] [--frames N] [--demo] [--keys] [--state FILE]
+fleet-gif emit <agent> <lane> <status> <note> [--file fleet.jsonl] [--now EPOCH]  (atomic heartbeat, no render)
 fleet-gif-core checkin <agent> <lane> <status> <note> [--file F] [--out GIF] [--now EPOCH] [--frames N] [--no-render]
 fleet-gif-core watch [checkins.jsonl] [--out GIF] [--command-sh PATH] [--from NAME] [--interval-ms N] [--now EPOCH] [--once] [--no-color] [--no-render] [--frames N]
 fleet-gif-core [checkins.jsonl] [out.gif] [now_epoch]  (legacy render)
@@ -1099,6 +1101,14 @@ fn run() -> CliResult<()> {
             Some(args) => run_render(args),
             None => Ok(()),
         },
+        Some("emit") => {
+            // Handover Part 3.1: atomic timestamped JSONL heartbeat.
+            // Reuse checkin lock/spool/validation; default fleet.jsonl, no render.
+            let mut a: Vec<String> = argv[1..].to_vec();
+            if !a.iter().any(|x| x=="--file") { a.push("--file".into()); a.push("fleet.jsonl".into()); }
+            if !a.iter().any(|x| x=="--no-render") { a.push("--no-render".into()); }
+            match parse_checkin_args(&a)? { Some(args)=>run_checkin(args), None=>Ok(()) }
+        }
         Some("checkin") => match parse_checkin_args(&argv[1..])? {
             Some(args) => run_checkin(args),
             None => Ok(()),
