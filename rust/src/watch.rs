@@ -896,6 +896,7 @@ fn status_color(lane: &Lane, now: i64) -> &'static str {
             Status::Blocked => "33",
             Status::Working if lane.is_stale(now) => "33",
             Status::Working => "32",
+            Status::Expired => "33",
             Status::Done => "34",
             Status::Failed | Status::Unknown => "35",
         }

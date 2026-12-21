@@ -69,9 +69,9 @@ LEVELS = "012345"
 LEVEL_NAME = ["worker", "project-lead", "program-lead",
               "department-lead", "chief", "human"]
 STATUS = {"w": "working", "d": "done", "b": "blocked", "f": "failed",
-          "?": "needs_human", "n": "next", "q": "question"}
+          "?": "needs_human", "n": "next", "q": "question", "x": "expired"}
 STATUS_EMOJI = {"w": "▶️", "d": "✅", "b": "⛔", "f": "💥",
-                "?": "🙋", "n": "⏭️", "q": "💡"}
+                "?": "🙋", "n": "⏭️", "q": "💡", "x": "⌛"}
 REV_STATUS = {v: k for k, v in STATUS.items()}
 B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
 

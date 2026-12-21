@@ -74,8 +74,9 @@ pub fn validate_status(v: &str) -> Result<Status, String> {
         "blocked" => Ok(Status::Blocked),
         "needs_human" | "needs-human" => Ok(Status::NeedsHuman),
         "failed" => Ok(Status::Failed),
+        "expired" => Ok(Status::Expired),
         _ => Err(format!(
-            "bad status {:?}: working|done|blocked|needs_human|failed",
+            "bad status {:?}: working|done|blocked|needs_human|failed|expired",
             v
         )),
     }

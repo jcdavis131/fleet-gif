@@ -50,7 +50,7 @@ fleet-gif emit <agent> <lane> <status> <note> [--file fleet.jsonl] [--now EPOCH]
 fleet-gif-core checkin <agent> <lane> <status> <note> [--file F] [--out GIF] [--now EPOCH] [--frames N] [--no-render]
 fleet-gif-core watch [checkins.jsonl] [--out GIF] [--command-sh PATH] [--from NAME] [--interval-ms N] [--now EPOCH] [--once] [--no-color] [--no-render] [--frames N]
 fleet-gif-core [checkins.jsonl] [out.gif] [now_epoch]  (legacy render)
-status: working|done|blocked|needs_human|failed
+status: working|done|blocked|needs_human|failed|expired
 render --keys (opt-in, stdin only): j/k move, Enter expand, t triage-only, v view, p pause, r refresh, q/Ctrl-C quit
 watch keys: j/k exceptions, J/K lane, t triage, a ack (confirm), c assign prompt, r refresh, q/Ctrl-C quit";
 

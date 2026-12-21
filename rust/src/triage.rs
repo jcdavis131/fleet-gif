@@ -28,6 +28,7 @@ pub struct Counts {
     pub working: usize,
     pub done: usize,
     pub stale: usize,
+    pub expired: usize,
     /// Lanes stamped beyond the future clock-skew allowance.
     pub future: usize,
 }
@@ -49,6 +50,7 @@ pub fn counts(fleet: &Fleet, now: i64) -> Counts {
                     k.stale += 1;
                 }
             }
+            Status::Expired => k.expired += 1,
             Status::Done => k.done += 1,
         }
     }
@@ -94,6 +96,7 @@ pub fn tier(fleet: &Fleet, now: i64) -> Tier {
     {
         Tier::Alert
     } else if k.blocked > 0
+        || k.expired > 0
         || k.stale > 0
         || silence.is_some_and(|age| age > crate::model::STALE_AFTER_SECS)
     {
@@ -121,8 +124,9 @@ pub fn rank(lane: &Lane, now: i64) -> u8 {
         Status::Failed | Status::Unknown => 1,
         Status::Blocked => 2,
         Status::Working if lane.is_stale(now) => 3,
-        Status::Working => 4,
-        Status::Done => 5,
+        Status::Expired => 4,
+        Status::Working => 5,
+        Status::Done => 6,
     }
 }
 
@@ -130,7 +134,7 @@ pub fn rank(lane: &Lane, now: i64) -> u8 {
 /// stale working (rank <= 3). The watch TUI's j/k focus and the
 /// triage-only filter both walk exactly this set.
 pub fn is_exception(lane: &Lane, now: i64) -> bool {
-    rank(lane, now) <= 3
+    rank(lane, now) <= 4
 }
 
 /// Lanes in display order: urgency band, then identity (agent, lane)
@@ -158,6 +162,7 @@ pub fn status_word(lane: &Lane, now: i64) -> &'static str {
         Status::Failed | Status::Unknown => "FAILED",
         Status::Blocked => "BLOCKED",
         Status::Working if lane.is_stale(now) => "STALE",
+        Status::Expired => "EXPIRED",
         Status::Working => "WORKING",
         Status::Done => "DONE",
     }
@@ -181,6 +186,7 @@ pub fn display_counts(fleet: &Fleet, now: i64) -> Counts {
             "FAILED" => k.failed += 1,
             "BLOCKED" => k.blocked += 1,
             "STALE" => k.stale += 1,
+            "EXPIRED" => k.expired += 1,
             "WORKING" => k.working += 1,
             _ => k.done += 1,
         }
@@ -216,6 +222,9 @@ pub fn header_label_for(fleet: &Fleet, now: i64, micro: bool) -> String {
     if k.stale > 0 {
         parts.push(format!("STALE {}", k.stale));
     }
+    if k.expired > 0 {
+        parts.push(format!("EXPIRED {}", k.expired));
+    }
     // Ingest errors only: future stamps already counted as FAILED.
     if fleet.ingest_errors > 0 {
         parts.push(format!("ERRORS {}", fleet.ingest_errors));
@@ -237,6 +246,9 @@ pub fn micro_header_label(fleet: &Fleet, now: i64) -> String {
     parts.push(format!("D{}", k.done));
     if k.stale > 0 {
         parts.push(format!("S{}", k.stale));
+    }
+    if k.expired > 0 {
+        parts.push(format!("X{}", k.expired));
     }
     let errors = error_count(fleet, now);
     if errors > 0 {
@@ -264,6 +276,8 @@ pub fn verdict(fleet: &Fleet, now: i64) -> String {
         format!("{} BLOCKED", k.blocked)
     } else if k.stale > 0 {
         format!("{} STALE", k.stale)
+    } else if k.expired > 0 {
+        format!("{} EXPIRED", k.expired)
     } else if newest_ts(fleet)
         .is_some_and(|newest| now.saturating_sub(newest) > crate::model::STALE_AFTER_SECS)
     {
@@ -332,6 +346,7 @@ pub fn legend_entries(fleet: &Fleet, now: i64) -> Vec<(&'static str, usize)> {
         ("WORKING", k.working),
         ("DONE", k.done),
         ("STALE", k.stale),
+        ("EXPIRED", k.expired),
     ];
     if fleet.ingest_errors > 0 {
         entries.push(("ERRORS", fleet.ingest_errors));

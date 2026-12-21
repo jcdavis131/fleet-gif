@@ -121,7 +121,7 @@ def _validate_map(m):
                                           and not isinstance(v, bool)):
                     raise ValueError(f"cell {k} not text/number: {c!r}")
             if c["status"] not in ("working", "done", "blocked",
-                                   "needs_human", "failed", "stalled"):
+                                   "needs_human", "failed", "stalled", "expired"):
                 raise ValueError(f"unknown status {c['status']!r}")
     return m
 
@@ -145,7 +145,7 @@ CELL_W, CELL_H, GAP, LABEL_W = _l["cell_w"], _l["cell_h"] + 4, _l["gap"], _l["la
 HEADER_H = _l["header_h"] + 2 if THEME["header"].get("show", True) else 4
 WIRE_STATUS = {"working": "working", "done": "done", "blocked": "blocked",
                "fail": "failed", "failed": "failed", "?": "needs_human",
-               "needs_human": "needs_human", "needs-human": "needs_human"}
+               "needs_human": "needs_human", "needs-human": "needs_human", "expired": "expired"}
 # Banner anti-gaming (panel K4), mirroring decision.py: self-reported
 # cod is capped and labelled; a check-in older than the board's stale
 # threshold (or future-dated / undated) is demoted and labelled STALE.
@@ -190,7 +190,7 @@ def latest_checkins(now=None):
             r = json.loads(line)
             assert isinstance(r, dict) and isinstance(r["lane"], str) and r["lane"] \
                 and isinstance(r["agent"], str) and r["agent"]
-            assert r["status"] in ("working","done","blocked","needs_human","failed")
+            assert r["status"] in ("working","done","blocked","needs_human","failed","expired")
             assert int(r["ts"]) > 0 and int(r["ts"]) <= now + 300, "future ts"
             r.setdefault("seq", 0); assert int(r["seq"]) >= 0
         except Exception:
@@ -352,9 +352,9 @@ def resolved_cells():
 
 # --- mobile + accessibility (mirrors flowchart.py; kept local so this file
 # stays standalone when copied without flowchart.py) -------------------------
-TRIAGE_ORDER = ("needs_human", "failed", "blocked", "stalled", "working", "done")
+TRIAGE_ORDER = ("needs_human", "failed", "blocked", "stalled", "expired", "working", "done")
 TRIAGE_LABELS = {"needs_human": "NEEDS YOU", "failed": "FAILED", "blocked": "BLOCKED",
-                 "stalled": "STALLED", "working": "WORKING", "done": "DONE"}
+                 "stalled": "STALLED", "expired": "EXPIRED", "working": "WORKING", "done": "DONE"}
 MOBILE_MIN_W, MOBILE_MAX_W, MOBILE_DEFAULT_W = 280, 480, 400
 MOBILE_MARGIN, MOBILE_CELL_H, MOBILE_GAP = 12, 80, 8
 MOBILE_STAGE_H, MOBILE_FOOTER_H = 28, 46
@@ -508,7 +508,7 @@ def _health(snap):
     counts = snap["counts"]
     if snap["errors"] or not counts or counts.get("needs_human") or counts.get("failed"):
         return COLORS["header_alert"], "ALERT"
-    if counts.get("blocked") or counts.get("stalled") or snap["doc_only"]:
+    if counts.get("blocked") or counts.get("stalled") or counts.get("expired") or snap["doc_only"]:
         return COLORS["header_warn"], "WARN"
     return COLORS["header_ok"], "OK"
 
@@ -586,7 +586,7 @@ def alt_json(snap=None):
                          + (", doc-only, not live" if c["doc_only"] else "") + ")")
     _words = {"needs_human": "needs you", "failed": "failed",
               "blocked": "blocked", "working": "working", "done": "done",
-              "stalled": "stale"}
+              "stalled": "stale", "expired": "expired"}
     lines.append("Legend: " + ", ".join(
         f"{g} means {_words.get(s, s)}" for s, g in data["legend"].items())
         + ". Status is also written in words on every cell; color is never the only signal.")

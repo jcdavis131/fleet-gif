@@ -188,10 +188,10 @@ def validate_spec(spec):
     return spec
 
 
-STATUSES = {"working", "done", "blocked", "failed", "needs_human"}
+STATUSES = {"working", "done", "blocked", "failed", "needs_human", "expired"}
 WIRE_STATUS = {"working": "working", "done": "done", "blocked": "blocked",
                "fail": "failed", "failed": "failed", "?": "needs_human",
-               "needs_human": "needs_human", "needs-human": "needs_human"}
+               "needs_human": "needs_human", "needs-human": "needs_human", "expired": "expired"}
 
 
 def font(size, bold=False):
@@ -434,7 +434,7 @@ def _alt_text_from(data):
                          + (f"; {c['bar']}" if c["bar"] else ""))
     _words = {"needs_human": "needs you", "failed": "failed",
               "blocked": "blocked", "working": "working", "done": "done",
-              "stalled": "stale"}
+              "stalled": "stale", "expired": "expired"}
     lines.append("Legend: " + ", ".join(
         f"{g} means {_words.get(s, s)}" for s, g in data["legend"].items())
         + ". Status is also written in words on every cell; color is never the only signal.")

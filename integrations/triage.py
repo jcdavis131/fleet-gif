@@ -32,7 +32,7 @@ import json
 import re
 import time
 
-STATUSES = ("working", "done", "blocked", "needs_human", "failed")
+STATUSES = ("working", "done", "blocked", "needs_human", "failed", "expired")
 ALERTABLE = ("needs_human", "failed", "blocked")  # webhook-worthy, triage order
 _ID = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _MAX_LINE = 8192  # same cap as main.rs load_cells_err (bytes there)
@@ -56,7 +56,7 @@ class Triage:
         self.extra_failed = extra_failed
         self.now = now
         counts = {"needs_human": 0, "failed": 0, "blocked": 0,
-                  "working": 0, "done": 0, "stale": 0}
+                  "working": 0, "done": 0, "stale": 0, "expired": 0}
         for c in cells:
             counts[c["status"]] += 1
             if c["status"] == "working" and now - c["ts"] > 900:
@@ -71,7 +71,7 @@ class Triage:
         red = (errors > 0 or not cells or newest > now + 300
                or counts["needs_human"] > 0 or counts["failed"] > 0
                or (newest > 0 and now - newest > 3600))
-        amber = (counts["blocked"] > 0 or counts["stale"] > 0
+        amber = (counts["blocked"] > 0 or counts["expired"] > 0 or counts["stale"] > 0
                  or (newest > 0 and now - newest > 900))
         self.state = "ALERT" if red else ("WARN" if amber else "OK")
 
@@ -84,6 +84,8 @@ class Triage:
         out += "B%dW%dD%d" % (k["blocked"], k["working"], k["done"])
         if k["stale"]:
             out += "S%d" % k["stale"]
+        if k["expired"]:
+            out += "X%d" % k["expired"]
         if k["errors"]:
             out += "E%d" % k["errors"]
         return out
@@ -98,6 +100,8 @@ class Triage:
                  "%d done" % k["done"]]
         if k["stale"]:
             parts.append("%d stale" % k["stale"])
+        if k["expired"]:
+            parts.append("%d expired" % k["expired"])
         if k["errors"]:
             parts.append("%d error rows" % k["errors"])
         return ", ".join(parts)

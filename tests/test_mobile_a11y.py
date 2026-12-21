@@ -357,7 +357,7 @@ def arch_checks(td):
     im = Image.open(mout)
     assert im.size[0] <= 480 and im.n_frames == 1, (im.size, im.n_frames)
     txt = open(os.path.join(td, "am.gif.alt.txt")).read()
-    assert "Triage: NEEDS YOU 0, FAILED 1, BLOCKED 1, STALLED 0, WORKING 1, DONE 3" in txt, txt
+    assert "Triage: NEEDS YOU 0, FAILED 1, BLOCKED 1, STALLED 0, EXPIRED 0, WORKING 1, DONE 3" in txt, txt
     assert "Health: alert" in txt and "Fanout [fan] blocked" in txt
     data = json.load(open(os.path.join(td, "am.gif.alt.json")))
     assert [c["lane"] for c in data["attention"]] == ["predict", "fanout"]

@@ -27,7 +27,7 @@ FILL = {"needs": RED, "blocked": (215, 125, 25), "stale": AMBER,
         "working": GREEN, "done": (45, 95, 180)}
 # Human layout contract (main.rs): header 72, rows top 80, row h 20,
 # pitch 22, legend 48. Named cap 18; this fleet needs 16 named rows.
-HEADER_H, ROWS_TOP, ROW_H, ROW_PITCH, LEGEND_H = 72, 80, 20, 22, 48
+HEADER_H, ROWS_TOP, ROW_H, ROW_PITCH, LEGEND_H = 72, 80, 20, 22, 68
 WORD_X, LANE_X = 42, 162
 
 # 5x5 glyph templates (main.rs `glyph`), for OCR-ing words out of

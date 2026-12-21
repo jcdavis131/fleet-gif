@@ -135,12 +135,17 @@ fn summary_bucket(lane: &Lane, now: i64, micro: bool) -> (u8, &'static str, Stat
         Status::Working if lane.is_stale(now) => {
             (3, if micro { "stale" } else { "STALE" }, Status::Working)
         }
-        Status::Working => (
+        Status::Expired => (
             4,
+            if micro { "expired" } else { "EXPIRED" },
+            Status::Expired,
+        ),
+        Status::Working => (
+            5,
             if micro { "working" } else { "WORKING" },
             Status::Working,
         ),
-        Status::Done => (5, if micro { "done" } else { "DONE" }, Status::Done),
+        Status::Done => (6, if micro { "done" } else { "DONE" }, Status::Done),
     }
 }
 
@@ -398,6 +403,7 @@ fn fill_color(lane: &Lane, now: i64) -> u8 {
         Status::Blocked => BLOCKED,
         Status::NeedsHuman => NEEDS_HUMAN,
         Status::Failed | Status::Unknown => FAILED,
+        Status::Expired => STALLED,
     }
 }
 

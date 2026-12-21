@@ -208,7 +208,7 @@ fn print_theme(t:&Theme){
 fn rank(c:&Checkin,now:i64)->u8{
     match c.status.as_str(){
         "needs_human"=>0, "failed"=>1, "blocked"=>2,
-        "working" if now-c.ts>900=>3, "working"=>4, "done"=>5, _=>1}}
+        "working" if now-c.ts>900=>3, "expired"=>4, "working"=>5, "done"=>6, _=>1}}
 fn sorted_cells(cells:&[Checkin],now:i64)->Vec<Checkin>{
     let mut v=cells.to_vec();
     // identity order inside a band: a check-in must not move its own cell
@@ -251,14 +251,14 @@ fn display_cells(cells:&[Checkin],now:i64)->Vec<Disp>{
     let sorted=sorted_cells(cells,now);
     if sorted.len()<=24{return sorted.into_iter().map(indiv).collect();}
     // bands by rank: 0 needs, 1 failed, 2 blocked, 3 stale, 4 fresh, 5 done
-    let mut bands:[Vec<Checkin>;6]=Default::default();
+    let mut bands:[Vec<Checkin>;7]=Default::default();
     for c in sorted{bands[rank(&c,now) as usize].push(c);}
-    let done_sum=if bands[5].is_empty(){None}else{
-        let newest=bands[5].iter().map(|c|c.ts).max().unwrap();
-        Some(summary(&bands[5],"done","done",newest))};
-    let indiv_n:usize=bands[..5].iter().map(|b|b.len()).sum();
+    let done_sum=if bands[6].is_empty(){None}else{
+        let newest=bands[6].iter().map(|c|c.ts).max().unwrap();
+        Some(summary(&bands[6],"done","done",newest))};
+    let indiv_n:usize=bands[..6].iter().map(|b|b.len()).sum();
     if indiv_n+done_sum.is_some() as usize<=DISPLAY_CAP{
-        let mut out:Vec<Disp>=bands[..5].iter().flatten().cloned().map(indiv).collect();
+        let mut out:Vec<Disp>=bands[..6].iter().flatten().cloned().map(indiv).collect();
         if let Some(d)=done_sum{out.push(d);}
         return out;}
     // Over cap: reserve one summary slot per non-empty band (+done), spend
@@ -266,11 +266,11 @@ fn display_cells(cells:&[Checkin],now:i64)->Vec<Disp>{
     // needs/failed/blocked (x3/x2/x2) until they are all individual or the
     // budget is gone, only then stale, only then fresh working. A working
     // individual cell never displaces a folded exception.
-    let reserve=bands[..5].iter().filter(|b|!b.is_empty()).count()
+    let reserve=bands[..6].iter().filter(|b|!b.is_empty()).count()
         +done_sum.is_some() as usize;
     let mut budget=DISPLAY_CAP.saturating_sub(reserve);
-    let mut quota=[0usize;5];
-    for cycle in [&[0usize,0,0,1,1,2,2][..],&[3][..],&[4][..]]{
+    let mut quota=[0usize;6];
+    for cycle in [&[0usize,0,0,1,1,2,2][..],&[3,4][..],&[5][..]]{
         while budget>0{
             let mut progressed=false;
             for &b in cycle{
@@ -280,16 +280,16 @@ fn display_cells(cells:&[Checkin],now:i64)->Vec<Disp>{
     // Backfill: a band shown in full frees its reserved summary slot.
     loop{
         let used:usize=quota.iter().sum::<usize>()
-            +bands[..5].iter().zip(&quota).filter(|(b,q)|b.len()>**q).count()
+            +bands[..6].iter().zip(&quota).filter(|(b,q)|b.len()>**q).count()
             +done_sum.is_some() as usize;
         if used>=DISPLAY_CAP{break;}
-        match (0..5).find(|&b|quota[b]<bands[b].len()){
+        match (0..6).find(|&b|quota[b]<bands[b].len()){
             Some(b)=>quota[b]+=1,None=>break}}
     let names=[("needs-more","needs_human"),("failed-more","failed"),
         ("blocked-more","blocked"),("stale-more","stale working"),
-        ("working-more","working")];
+        ("expired-more","expired"),("working-more","working")];
     let mut out:Vec<Disp>=Vec::new();
-    for b in 0..5{
+    for b in 0..6{
         if bands[b].is_empty(){continue;}
         // Exception bands: newest exception is ALWAYS individual (a fresh
         // escalation must not fold into the summary), then oldest waiting.
@@ -340,6 +340,7 @@ fn header_label(cells:&[Checkin],now:i64,errors:usize)->String{
     if k.failed>0{label+=&format!("F{}",fmt_count(k.failed));}
     label+=&format!("B{}W{}D{}",fmt_count(k.blocked),fmt_count(k.working),fmt_count(k.done));
     if k.stale>0{label+=&format!("S{}",fmt_count(k.stale));}
+    if k.expired>0{label+=&format!("X{}",fmt_count(k.expired));}
     if errors>0{label+=&format!("E{}",fmt_count(errors));}
     label}
 fn min_geometry(disp:&[Disp],cells:&[Checkin],now:i64,errors:usize,t:&Theme)
@@ -390,12 +391,12 @@ fn cells_sig(disp:&[Disp],g:&Geom)->String{
         h^=b as u64;h=h.wrapping_mul(0x100000001b3);}}
     format!("fleet-cells:{:016x}",h)}
 #[derive(Default,Clone,Copy)]
-struct Counts{needs:usize,failed:usize,blocked:usize,working:usize,done:usize,stale:usize}
+struct Counts{needs:usize,failed:usize,blocked:usize,working:usize,done:usize,stale:usize,expired:usize}
 fn counts(cells:&[Checkin],now:i64)->Counts{let mut k=Counts::default();
     for c in cells{match c.status.as_str(){
         "needs_human"=>k.needs+=1,"failed"=>k.failed+=1,"blocked"=>k.blocked+=1,
         "working"=>{k.working+=1;if now-c.ts>900{k.stale+=1;}}
-        "done"=>k.done+=1,_=>k.failed+=1}}k}
+        "done"=>k.done+=1,"expired"=>k.expired+=1,_=>k.failed+=1}}k}
 fn lum(p:[u8;3])->f64{let f=|v:u8|{let v=v as f64/255.0;
     if v<=0.03928{v/12.92}else{((v+0.055)/1.055).powf(2.4)}};
     0.2126*f(p[0])+0.7152*f(p[1])+0.0722*f(p[2])}
@@ -413,7 +414,7 @@ fn status_of(c:&Checkin,now:i64,t:&Theme)->(u8,char){
         "working" if age>3600=>(6,g[5]),
         "working" if age>900=>(7,g[5]),
         "working"=>(2,g[0]), "done"=>(3,g[1]), "blocked"=>(4,g[2]),
-        "needs_human"=>(5,g[3]), "failed"=>(6,g[4]),
+        "needs_human"=>(5,g[3]), "failed"=>(6,g[4]), "expired"=>(7,'X'),
         _=>(6,'?'), // unknown: fail-visible
     }
 }
@@ -494,11 +495,11 @@ fn cell_pixels_n(c:&Checkin,i:usize,now:i64,frame:usize,t:&Theme,count:usize,sum
 fn header_state(cells:&[Checkin],now:i64,errors:usize)->(bool,bool){
     let newest=cells.iter().map(|c|c.ts).max().unwrap_or(0);
     let unknown=cells.iter().any(|c|!matches!(c.status.as_str(),
-        "working"|"done"|"blocked"|"needs_human"|"failed"));
+        "working"|"done"|"blocked"|"needs_human"|"failed"|"expired"));
     let red=errors>0||cells.is_empty()||unknown||newest>now+300
         ||cells.iter().any(|c|matches!(c.status.as_str(),"needs_human"|"failed"))
         ||(newest>0&&now-newest>3600);
-    let amber=cells.iter().any(|c|c.status=="blocked"||(c.status=="working"&&now-c.ts>900))
+    let amber=cells.iter().any(|c|c.status=="blocked"||c.status=="expired"||(c.status=="working"&&now-c.ts>900))
         ||(newest>0&&now-newest>900);
     (red,amber)}
 // Triage signature baked into the GIF comments at full render. Append
@@ -508,8 +509,8 @@ fn header_state(cells:&[Checkin],now:i64,errors:usize)->(bool,bool){
 fn triage_sig(cells:&[Checkin],now:i64,errors:usize)->String{
     let k=counts(cells,now);
     let (red,amber)=header_state(cells,now,errors);
-    format!("fleet-triage:!{}F{}B{}W{}D{}S{}E{}R{}A{}",
-        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,errors,
+    format!("fleet-triage:!{}F{}B{}W{}D{}S{}X{}E{}R{}A{}",
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,k.expired,errors,
         red as u8,amber as u8)}
 fn header_pixels(cells:&[Checkin],width:usize,now:i64,t:&Theme)->Vec<u8>{
     header_pixels_err(cells,width,now,t,0)}
@@ -598,7 +599,7 @@ fn load_cells_err(in_path:&str)->(Vec<Checkin>,usize){
         let valid_id=|v:&str|!v.is_empty()&&v.len()<=128
             &&v.chars().all(|ch|ch.is_ascii_alphanumeric()||"._/-".contains(ch));
         if has_dup_keys(line)||!valid_id(&c.agent)||!valid_id(&c.lane)||c.ts<=0
-            ||!matches!(c.status.as_str(),"working"|"done"|"blocked"|"needs_human"|"failed"){
+            ||!matches!(c.status.as_str(),"working"|"done"|"blocked"|"needs_human"|"failed"|"expired"){
             errors+=1;
             let key=format!("error/row{}",errors);
             if !latest.contains_key(&key){order.push(key.clone());}
@@ -689,9 +690,9 @@ fn append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)
     let k=counts(&cells,now);
     let x0=g.gap+(idx%g.cols)*(g.cw+g.gap);
     let y0=g.header+g.gap+(idx/g.cols)*(g.ch+g.gap);
-    println!("append cell={} ({}/{}) at {},{} frames=+{} bytes_added={} total={} display={} triage=!{} F{} B{} W{} D{} S{}",
+    println!("append cell={} ({}/{}) at {},{} frames=+{} bytes_added={} total={} display={} triage=!{} F{} B{} W{} D{} S{} X{}",
         idx+1,agent,lane,x0,y0,added,gif.len()-before,gif.len(),disp.len(),
-        k.needs,k.failed,k.blocked,k.working,k.done,k.stale);
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,k.expired);
     true
 }
 
@@ -706,17 +707,17 @@ fn micro_mode()->bool{std::env::var("FLEET_MICRO").map(|v|v=="1").unwrap_or(fals
 const HUMAN_W:usize=400;
 const HUMAN_NAMED_CAP:usize=18;
 const ROW_H:usize=20; const ROW_PITCH:usize=22; const ROW_MARGIN:usize=8;
-const HUMAN_HEADER_H:usize=72; const LEGEND_H:usize=48;
+const HUMAN_HEADER_H:usize=72; const LEGEND_H:usize=68;
 const WORD_X:usize=42; const LANE_X:usize=162; // shape zone, then status word column
 #[derive(Clone,Copy,PartialEq)]
-enum Band{Needs,Failed,Blocked,Stale,Working,Done}
+enum Band{Needs,Failed,Blocked,Stale,Expired,Working,Done}
 impl Band{
     fn word(self)->&'static str{match self{
         Band::Needs=>"NEEDS YOU",Band::Failed=>"FAILED",Band::Blocked=>"BLOCKED",
-        Band::Stale=>"STALE",Band::Working=>"WORKING",Band::Done=>"DONE"}}
+        Band::Stale=>"STALE",Band::Expired=>"EXPIRED",Band::Working=>"WORKING",Band::Done=>"DONE"}}
     fn color(self)->u8{match self{ // palette: needs failed blocked stalled working done
         Band::Needs=>5,Band::Failed=>6,Band::Blocked=>4,
-        Band::Stale=>7,Band::Working=>2,Band::Done=>3}}
+        Band::Stale=>7,Band::Expired=>7,Band::Working=>2,Band::Done=>3}}
 }
 #[derive(Clone)]
 struct HRow{band:Band,word:String,label:String,count:usize,summary:bool,
@@ -729,22 +730,22 @@ fn lane_label(c:&Checkin,width:usize)->String{
         format!("{}..",cut.trim_end_matches(['-','/','.','_']))}}
 fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
     let sorted=sorted_cells(cells,now);
-    let mut bands:[Vec<Checkin>;6]=Default::default();
+    let mut bands:[Vec<Checkin>;7]=Default::default();
     for c in sorted{bands[rank(&c,now) as usize].push(c);}
-    let band_of=[Band::Needs,Band::Failed,Band::Blocked,Band::Stale,Band::Working];
+    let band_of=[Band::Needs,Band::Failed,Band::Blocked,Band::Stale,Band::Expired,Band::Working];
     let names=[("needs-more","needs_human"),("failed-more","failed"),
         ("blocked-more","blocked"),("stale-more","stale working"),
-        ("working-more","working")];
-    let candidates:usize=bands[..5].iter().map(|b|b.len()).sum();
-    let mut quota=[0usize;5];
+        ("expired-more","expired"),("working-more","working")];
+    let candidates:usize=bands[..6].iter().map(|b|b.len()).sum();
+    let mut quota=[0usize;6];
     if candidates<=HUMAN_NAMED_CAP{
-        for b in 0..5{quota[b]=bands[b].len();}
+        for b in 0..6{quota[b]=bands[b].len();}
     }else{
         // Exception-first weighted round-robin (needs x3, failed/blocked
         // x2), then stale, then fresh working: a working row never
         // displaces a folded exception. Summary rows preserve the rest.
         let mut budget=HUMAN_NAMED_CAP;
-        for cycle in [&[0usize,0,0,1,1,2,2][..],&[3][..],&[4][..]]{
+        for cycle in [&[0usize,0,0,1,1,2,2][..],&[3,4][..],&[5][..]]{
             while budget>0{
                 let mut progressed=false;
                 for &b in cycle{
@@ -752,7 +753,7 @@ fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
                     if quota[b]<bands[b].len(){quota[b]+=1;budget-=1;progressed=true;}}
                 if !progressed{break;}}}}
     let mut out:Vec<HRow>=Vec::new();
-    for b in 0..5{
+    for b in 0..6{
         if bands[b].is_empty(){continue;}
         // Exception bands: newest exception is ALWAYS named (a fresh
         // escalation must not fold), then oldest waiting. Other bands:
@@ -784,10 +785,10 @@ fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
             out.push(HRow{band:band_of[b],word:String::new(),
                 label:format!("+{} MORE {}",fold.len(),more_word),
                 count:fold.len(),summary:true,members:d.members,c:d.c});}}
-    if !bands[5].is_empty(){
-        let newest=bands[5].iter().map(|c|c.ts).max().unwrap();
-        let d=summary(&bands[5],"done","done",newest);
-        let n=bands[5].len();
+    if !bands[6].is_empty(){
+        let newest=bands[6].iter().map(|c|c.ts).max().unwrap();
+        let d=summary(&bands[6],"done","done",newest);
+        let n=bands[6].len();
         out.push(HRow{band:Band::Done,word:String::new(),
             label:format!("DONE {} {}",n,if n==1{"LANE"}else{"LANES"}),
             count:n,summary:true,members:d.members,c:d.c});}
@@ -796,7 +797,7 @@ fn human_header_lines(cells:&[Checkin],now:i64,errors:usize)->(String,String,Str
     let k=counts(cells,now);
     let newest=cells.iter().map(|c|c.ts).max().unwrap_or(0);
     let unknown=cells.iter().filter(|c|!matches!(c.status.as_str(),
-        "working"|"done"|"blocked"|"needs_human"|"failed")).count();
+        "working"|"done"|"blocked"|"needs_human"|"failed"|"expired")).count();
     let no_data=cells.is_empty()||(errors>0&&cells.iter().all(|c|
         c.agent=="error"&&c.lane=="no-data"));
     let line1=if no_data{"NO DATA".into()}
@@ -804,6 +805,7 @@ fn human_header_lines(cells:&[Checkin],now:i64,errors:usize)->(String,String,Str
         else if k.failed>0{format!("{} FAILED",k.failed)}
         else if k.blocked>0{format!("{} BLOCKED",k.blocked)}
         else if k.stale>0{format!("{} STALE",k.stale)}
+        else if k.expired>0{format!("{} EXPIRED",k.expired)}
         else if k.working>0{format!("{} WORKING",k.working)}
         else if k.done>0{"ALL DONE".into()}
         else{"NO DATA".into()};
@@ -813,6 +815,7 @@ fn human_header_lines(cells:&[Checkin],now:i64,errors:usize)->(String,String,Str
     t2.push(format!("{} WORKING",k.working));
     let mut t3:Vec<String>=vec![format!("{} DONE",k.done)];
     if k.stale>0{t3.push(format!("{} STALE",k.stale));}
+    if k.expired>0{t3.push(format!("{} EXPIRED",k.expired));}
     if errors>0{t3.push(format!("ERRORS {}",errors));}
     if unknown>0{t3.push(format!("UNKNOWN {}",unknown));}
     if !no_data&&newest>now+300{t3.push("FUTURE DATA".into());}
@@ -880,6 +883,10 @@ fn draw_shape(px:&mut [u8],w:usize,band:Band,x:usize,y:usize,ink:u8){
                 fill_rect(px,w,x,yy,1,1,ink);fill_rect(px,w,x+19,yy,1,1,ink);}}
             fill_rect(px,w,x+9,y+3,2,5,ink);
             fill_rect(px,w,x+9,y+7,5,2,ink);}
+        Band::Expired=>{ // framed X: heartbeat ended, not done
+            rect_border(px,w,x,y,20,14,ink);
+            for i in 0..8{fill_rect(px,w,x+6+i,y+3+i,2,2,ink);
+                fill_rect(px,w,x+13-i,y+3+i,2,2,ink);}}
         Band::Working=>{ // play triangle
             for i in 0..6{fill_rect(px,w,x+5+i,y+1+i,2,12-2*i,ink);}}
         Band::Done=>{ // check mark
@@ -916,12 +923,13 @@ fn human_legend_pixels(l:&HLayout)->Vec<u8>{
     // would lie under light/colorblind themes, chips never do.
     let mut px=vec![0u8;l.width*LEGEND_H];
     fill_rect(&mut px,l.width,ROW_MARGIN,0,l.width-2*ROW_MARGIN,1,10);
-    let lines=[[Band::Needs,Band::Failed,Band::Blocked],
-               [Band::Stale,Band::Working,Band::Done]];
+    let lines:Vec<Vec<Band>>=vec![vec![Band::Needs,Band::Failed,Band::Blocked],
+               vec![Band::Stale,Band::Expired],
+               vec![Band::Working,Band::Done]];
     for (li,line) in lines.iter().enumerate(){
         let y=8+li*20;
         let mut x=12usize;
-        for band in line{
+        for band in line.iter().copied(){
             fill_rect(&mut px,l.width,x,y,14,12,band.color());
             rect_border(&mut px,l.width,x,y,14,12,10);
             draw_text(&mut px,l.width,band.word(),x+18,y+1,2,1);
@@ -948,20 +956,52 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
         gif.extend_from_slice(sig.as_bytes()); gif.push(0);}
     // Frame 0 is the whole story (static thumbnail / animation off), held
     // longest; later frames only pulse working / flash needs-you.
+    // Frame 0 full; frames 1-3 are delta sub-rects (only pulse/flash rows
+    // change), disposal=1. Same pixels, far fewer bytes (v1.2).
     for frame in 0..4{
-        let mut px=vec![0u8;l.width*l.height];
-        blit(&mut px,l.width,&human_header_pixels(&l,&cells,now,errors,t),l.header_h,0);
-        for (i,row) in l.rows.iter().enumerate(){
-            blit(&mut px,l.width,&human_row_pixels(&l,row,frame,t),ROW_H,l.rows_y[i]);}
-        blit(&mut px,l.width,&human_legend_pixels(&l),LEGEND_H,l.legend_y);
-        write_frame(&mut gif,0,0,l.width,l.height,&px,1,if frame==0{120}else{50});
+        if frame==0{
+            let mut px=vec![0u8;l.width*l.height];
+            blit(&mut px,l.width,&human_header_pixels(&l,&cells,now,errors,t),l.header_h,0);
+            for (i,row) in l.rows.iter().enumerate(){
+                blit(&mut px,l.width,&human_row_pixels(&l,row,frame,t),ROW_H,l.rows_y[i]);}
+            blit(&mut px,l.width,&human_legend_pixels(&l),LEGEND_H,l.legend_y);
+            write_frame(&mut gif,0,0,l.width,l.height,&px,1,120);
+        }else{
+            let changed:Vec<usize>=l.rows.iter().enumerate()
+                .filter(|(_,r)|matches!(r.band,Band::Working|Band::Needs))
+                .map(|(i,_)|i).collect();
+            if changed.is_empty(){
+                // 1x1 no-op frame keeps timing/loop shape
+                write_frame(&mut gif,l.width-1,l.height-1,1,1,&[0],1,50);
+            }else{
+                // One delta frame: bounding box of changed rows only.
+                let y0=l.rows_y[changed[0]];
+                let y1=l.rows_y[*changed.last().unwrap()]+ROW_H;
+                let mut px=vec![0u8;l.width*(y1-y0)];
+                for i in changed{
+                    let row_px=human_row_pixels(&l,&l.rows[i],frame,t);
+                    let off=(l.rows_y[i]-y0)*l.width;
+                    px[off..off+l.width*ROW_H].copy_from_slice(&row_px);
+                }
+                // Unchanged rows inside bbox: repaint from frame-0 pixels
+                // would need full canvas; instead fill gaps with bg+rows.
+                for (i,row) in l.rows.iter().enumerate(){
+                    if l.rows_y[i]>=y0&&l.rows_y[i]<y1&&!matches!(row.band,Band::Working|Band::Needs){
+                        let row_px=human_row_pixels(&l,row,0,t);
+                        let off=(l.rows_y[i]-y0)*l.width;
+                        px[off..off+l.width*ROW_H].copy_from_slice(&row_px);
+                    }
+                }
+                write_frame(&mut gif,0,y0,l.width,y1-y0,&px,1,50);
+            }
+        }
     }
     gif.push(0x3B);
     atomic_write(out_path,&gif);
     let k=counts(&cells,now);
-    println!("cells={} display={} {}x{} frames=4 bytes={} red={} amber={} errors={} as_of={} triage=!{} F{} B{} W{} D{} S{}",
+    println!("cells={} display={} {}x{} frames=4 bytes={} red={} amber={} errors={} as_of={} triage=!{} F{} B{} W{} D{} S{} X{}",
         cells.len(),l.rows.len(),l.width,l.height,gif.len(),any_red,any_amber,errors,now,
-        k.needs,k.failed,k.blocked,k.working,k.done,k.stale);
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,k.expired);
     if std::env::var("FLEET_VERBOSE").is_ok(){
         for r in &l.rows{println!("{}/{} {} age={}s x{} {}",
             r.c.agent,r.c.lane,r.c.status,now-r.c.ts,r.count,r.c.note);}}}
@@ -1008,9 +1048,9 @@ fn human_append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&
     gif.push(0x3B);
     atomic_write(gif_path,&gif);
     let k=counts(&cells,now);
-    println!("append cell={} ({}/{}) at 0,{} frames=+{} bytes_added={} total={} display={} triage=!{} F{} B{} W{} D{} S{}",
+    println!("append cell={} ({}/{}) at 0,{} frames=+{} bytes_added={} total={} display={} triage=!{} F{} B{} W{} D{} S{} X{}",
         idx+1,agent,lane,l.rows_y[idx],added,gif.len()-before,gif.len(),l.rows.len(),
-        k.needs,k.failed,k.blocked,k.working,k.done,k.stale);
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,k.expired);
     true}
 
 fn main(){
@@ -1090,8 +1130,8 @@ fn full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
     gif.push(0x3B);
     atomic_write(out_path,&gif);
     let k=counts(&cells,now);
-    println!("cells={} display={} {}x{} frames=4 bytes={} red={} amber={} errors={} as_of={} triage=!{} F{} B{} W{} D{} S{}",
+    println!("cells={} display={} {}x{} frames=4 bytes={} red={} amber={} errors={} as_of={} triage=!{} F{} B{} W{} D{} S{} X{}",
         cells.len(),disp.len(),width,height,gif.len(),any_red,any_amber,errors,now,
-        k.needs,k.failed,k.blocked,k.working,k.done,k.stale);
+        k.needs,k.failed,k.blocked,k.working,k.done,k.stale,k.expired);
     if std::env::var("FLEET_VERBOSE").is_ok(){for d in &disp{println!("{}/{} {} age={}s x{} {}",d.c.agent,d.c.lane,d.c.status,now-d.c.ts,d.count,d.c.note);}}
 }

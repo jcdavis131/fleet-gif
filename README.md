@@ -100,6 +100,23 @@ glanceable image:
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## What's new in v1.2 — honest expiry, smaller GIF
+
+**Expired, never silently done** (`python3 expire.py [--after-min 240]
+[--apply]`): working lanes with no heartbeat past the threshold get an
+explicit appended `expired` record (dry-run default, flock + re-read
+under lock, idempotent, history preserved; a fresh check-in revives).
+`EXPIRED` is a first-class plain-word band in the human GIF, doctor
+(`X` count), checkin, and the Rust core. **Smaller readable GIF**:
+human full render now writes frame 0 full + delta sub-rect frames
+(only pulse/flash rows) — measured 46,445B → 17,190B (-63%) on an
+88-lane board, same words/names/legend. **Chat decision cards**
+(`shine.py cards --format chat`): numbered options with exact
+hash-bound `act` commands, paste-ready for chat. **Rust emit default**
+(`./emit.sh`): uses the Rust `fleet-gif emit` binary when built,
+labelled `checkin.sh` fallback otherwise; `watch.sh` already
+Rust-default. Onboard demo runs in ~0.5s.
+
 ## What's new in v1.1 — shine: attention surfaces
 
 Ranked by attention saved. **Decision cards** (`python3 shine.py cards

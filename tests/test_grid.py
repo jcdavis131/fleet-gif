@@ -25,7 +25,7 @@ try:
     out = subprocess.run([binp, jl, gif, "1797523038"], check=True,
                          capture_output=True, text=True).stdout
     # human default: 9 named rows + done collapsed to one = 10 rows, 400px
-    assert "cells=12 display=10 400x354 frames=4" in out, out
+    assert "cells=12 display=10 400x374 frames=4" in out, out
     assert "triage=!2 F2 B2 W3 D3 S0" in out, out  # header counts, triage order
     # urgency sort: needs first, done last, regardless of input order
     lines=[l for l in out.splitlines() if l.startswith("demo/")]
@@ -35,7 +35,7 @@ try:
     # (needs-human) row directly under it, full width
     with Image.open(gif) as _im:
         _im.seek(0); _rgb=_im.convert("RGB")
-        assert _im.size==(400,354), _im.size
+        assert _im.size==(400,374), _im.size
     assert _rgb.getpixel((1,12))==(210,35,35)
     assert _rgb.getpixel((399,71))==(210,35,35)  # header band is 72 tall
     assert _rgb.getpixel((388,82))==(210,35,35), _rgb.getpixel((388,82))  # needs row fill

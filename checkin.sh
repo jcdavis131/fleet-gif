@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: ./checkin.sh agent lane status "note"
-#   status: working|done|blocked|needs_human|failed
+#   status: working|done|blocked|needs_human|failed|expired
 #   or:   ./checkin.sh --micro '0d:oa=87%>oc' [agent]  (docs/PROTOCOL.md)
 # MICRO=1 also prints micro code. ARCH=1 renders pipeline board instead.
 # Scale: display is capped (60 cells, exceptions grouped per band with
@@ -38,8 +38,8 @@ fi
 [ $# -eq 4 ] || { echo "usage: checkin.sh agent lane status \"note\" (quote the note)" >&2; exit 2; }
 [ "$3" = needs-human ] && set -- "$1" "$2" needs_human "$4"
 case "$3" in
-  working|done|blocked|needs_human|failed) ;;
-  *) echo "bad status: $3 (working|done|blocked|needs_human|failed)" >&2; exit 2 ;;
+  working|done|blocked|needs_human|failed|expired) ;;
+  *) echo "bad status: $3 (working|done|blocked|needs_human|failed|expired)" >&2; exit 2 ;;
 esac
 # Each name individually: an empty agent with a non-empty lane (or
 # vice versa) must not slip through a concatenated check.
@@ -179,7 +179,7 @@ try:
         if type(seq) is not int or not 0 <= seq <= 2**53 - 1:
             raise ValueError("bad seq")
         status = "needs_human" if r["status"] == "needs-human" else r["status"] if r["status"] in (
-            "working", "done", "blocked", "needs_human", "failed") \
+            "working", "done", "blocked", "needs_human", "failed", "expired") \
             else "unknown"
         return {"agent": r["agent"], "lane": r["lane"], "status": status,
                 "note": r.get("note", ""), "ts": ts}

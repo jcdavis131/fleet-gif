@@ -61,7 +61,7 @@ ROW_H = 20               # row height px
 ROW_PITCH = 22           # row top-to-top px (20 row + 2 gap)
 ROW_MARGIN = 8           # row x; row w = width - 2*ROW_MARGIN
 HUMAN_HEADER_H = 72      # header band height (0 if theme hides header)
-LEGEND_H = 48            # legend footer height
+LEGEND_H = 68            # legend footer height
 ROWS_TOP_GAP = 8         # rows_top = header_h + 8
 LEGEND_GAP = 8           # legend_y = rows_top + rows_h + 8
 STALE_AFTER = 900        # working >15m = STALE band
@@ -75,11 +75,11 @@ GEOMETRY = {
     "source": "main.rs human_layout/human_rows constants",
 }
 
-STATUSES = ("working", "done", "blocked", "needs_human", "failed")
+STATUSES = ("working", "done", "blocked", "needs_human", "failed", "expired")
 BAND_WORD = {0: "NEEDS YOU", 1: "FAILED", 2: "BLOCKED",
-             3: "STALE", 4: "WORKING", 5: "DONE"}
+             3: "STALE", 4: "EXPIRED", 5: "WORKING", 6: "DONE"}
 BAND_NAME = {0: "needs", 1: "failed", 2: "blocked",
-             3: "stale", 4: "working", 5: "done"}
+             3: "stale", 4: "expired", 5: "working", 6: "done"}
 ALLOWED_SCHEMES = ("http", "https", "session")
 MAX_URL_LEN = 2048
 MAX_SESSION_LEN = 128
@@ -324,9 +324,11 @@ def rank(cell, now):
     if s == "blocked":
         return 2
     if s == "working":
-        return 3 if now - cell["ts"] > STALE_AFTER else 4
+        return 3 if now - cell["ts"] > STALE_AFTER else 5
+    if s == "expired":
+        return 4
     if s == "done":
-        return 5
+        return 6
     return 1
 
 
@@ -336,7 +338,7 @@ def _sorted_cells(cells, now):
 
 def _counts(cells, now):
     k = {"needs": 0, "failed": 0, "blocked": 0,
-         "working": 0, "done": 0, "stale": 0}
+         "working": 0, "done": 0, "stale": 0, "expired": 0}
     for c in cells:
         s = c["status"]
         if s == "needs_human":
@@ -347,6 +349,8 @@ def _counts(cells, now):
             k["working"] += 1
             if now - c["ts"] > STALE_AFTER:
                 k["stale"] += 1
+        elif s == "expired":
+            k["expired"] += 1
         elif s == "done":
             k["done"] += 1
         else:
@@ -369,6 +373,8 @@ def header_lines(cells, now, errors):
         line1 = "%d BLOCKED" % k["blocked"]
     elif k["stale"] > 0:
         line1 = "%d STALE" % k["stale"]
+    elif k["expired"] > 0:
+        line1 = "%d EXPIRED" % k["expired"]
     elif k["working"] > 0:
         line1 = "%d WORKING" % k["working"]
     elif k["done"] > 0:
@@ -380,6 +386,8 @@ def header_lines(cells, now, errors):
     t3 = ["%d DONE" % k["done"]]
     if k["stale"] > 0:
         t3.append("%d STALE" % k["stale"])
+    if k["expired"] > 0:
+        t3.append("%d EXPIRED" % k["expired"])
     if errors > 0:
         t3.append("ERRORS %d" % errors)
     if not no_data and newest > now + 300:
@@ -406,16 +414,16 @@ def human_rows(cells, now, width):
     """Row dicts in GIF order: named rows, per-band '+N MORE' summaries,
     one DONE summary row. Each row: band, word, label, count, summary,
     members (full check-in dicts)."""
-    bands = [[] for _ in range(6)]
+    bands = [[] for _ in range(7)]
     for c in _sorted_cells(cells, now):
         bands[rank(c, now)].append(c)
-    candidates = sum(len(b) for b in bands[:5])
-    quota = [0] * 5
+    candidates = sum(len(b) for b in bands[:6])
+    quota = [0] * 6
     if candidates <= HUMAN_NAMED_CAP:
-        quota = [len(b) for b in bands[:5]]
+        quota = [len(b) for b in bands[:6]]
     else:
         budget = HUMAN_NAMED_CAP
-        for cycle in ([0, 0, 0, 1, 1, 2, 2], [3], [4]):
+        for cycle in ([0, 0, 0, 1, 1, 2, 2], [3, 4], [5]):
             while budget > 0:
                 progressed = False
                 for b in cycle:
@@ -428,7 +436,7 @@ def human_rows(cells, now, width):
                 if not progressed:
                     break
     out = []
-    for b in range(5):
+    for b in range(6):
         if not bands[b]:
             continue
         by_age = sorted(bands[b],
@@ -457,11 +465,11 @@ def human_rows(cells, now, width):
                         "label": "+%d MORE %s" % (len(fold), more_word),
                         "count": len(fold), "summary": True,
                         "members": fold})
-    if bands[5]:
-        n = len(bands[5])
-        out.append({"band": 5, "word": "",
+    if bands[6]:
+        n = len(bands[6])
+        out.append({"band": 6, "word": "",
                     "label": "DONE %d %s" % (n, "LANE" if n == 1 else "LANES"),
-                    "count": n, "summary": True, "members": bands[5]})
+                    "count": n, "summary": True, "members": bands[6]})
     return out
 
 

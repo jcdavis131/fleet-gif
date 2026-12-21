@@ -401,7 +401,7 @@ fn human_first_default_micro_opt_in() {
     let words: Vec<&str> = legend.iter().map(|(w, _)| *w).collect();
     assert_eq!(
         words,
-        ["NEEDS YOU", "FAILED", "BLOCKED", "WORKING", "DONE", "STALE"]
+        ["NEEDS YOU", "FAILED", "BLOCKED", "WORKING", "DONE", "STALE", "EXPIRED"]
     );
     assert_eq!(legend.iter().map(|(_, c)| c).sum::<usize>(), fleet.len());
 

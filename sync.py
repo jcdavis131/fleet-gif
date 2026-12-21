@@ -79,7 +79,7 @@ GENESIS = "0" * 64
 HOST = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")       # also the filename
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # agent/lane
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-STATUSES = ("working", "done", "blocked", "failed", "needs_human")
+STATUSES = ("working", "done", "blocked", "failed", "needs_human", "expired")
 KEYS = {"v", "alg", "host", "seq", "ts", "agent", "lane", "status",
         "note", "prev_hash", "hash", "sig"}
 PAYLOAD_KEYS = KEYS - {"hash", "sig"}

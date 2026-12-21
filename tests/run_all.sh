@@ -30,4 +30,5 @@ python3 tests/test_bench_decision.py
 python3 tests/test_hotspots.py
 python3 tests/test_bench_formats.py
 python3 tests/test_shine.py
+python3 tests/test_v12.py
 echo "ALL PASS"

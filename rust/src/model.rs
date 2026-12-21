@@ -17,6 +17,8 @@ pub enum Status {
     Blocked,
     NeedsHuman,
     Failed,
+    /// Heartbeat ended past expiry threshold (expire.py). Not done.
+    Expired,
     /// Unrecognised status string. Fail-visible: triage counts it as failed
     /// and the renderer draws `?`, never silently as progress.
     Unknown,
@@ -30,6 +32,7 @@ impl Status {
             "blocked" => Status::Blocked,
             "needs_human" | "needs-human" => Status::NeedsHuman,
             "failed" => Status::Failed,
+            "expired" => Status::Expired,
             _ => Status::Unknown,
         }
     }
@@ -41,6 +44,7 @@ impl Status {
             Status::Blocked => "blocked",
             Status::NeedsHuman => "needs_human",
             Status::Failed => "failed",
+            Status::Expired => "expired",
             Status::Unknown => "unknown",
         }
     }
@@ -54,6 +58,7 @@ impl Status {
             Status::Blocked => 'B',
             Status::NeedsHuman => '!',
             Status::Failed => 'F',
+            Status::Expired => 'X',
             Status::Unknown => '?',
         }
     }

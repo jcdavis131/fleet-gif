@@ -27,9 +27,9 @@ for line in lines:
 now=int(time.time()); c=collections.Counter(r["status"] for r in latest.values())
 stale=[r for r in latest.values() if r["status"]=="working"
        and (now-r["ts"]>stale_min*60 or r["ts"]-now>300)]
-print(f"triage !{c['needs_human']} F{c['failed']} B{c['blocked']} W{c['working']} D{c['done']} S{len(stale)} E{err} lanes={len(latest)}")
+print(f"triage !{c['needs_human']} F{c['failed']} B{c['blocked']} W{c['working']} D{c['done']} S{len(stale)} X{c['expired']} E{err} lanes={len(latest)}")
 for r in sorted(latest.values(),key=lambda r:r["ts"]):
  age=max(0,(now-r["ts"])//60)
- if r["status"] in ("needs_human","failed") or r in stale:
+ if r["status"] in ("needs_human","failed","expired") or r in stale:
   print(f"{r['status']} {clean(r['agent'])}/{clean(r['lane'])} age={age}m {clean(r.get('note',''))[:80]}")
-sys.exit(1 if c["needs_human"] or c["failed"] or stale else 0)
+sys.exit(1 if c["needs_human"] or c["failed"] or c["expired"] or stale else 0)
