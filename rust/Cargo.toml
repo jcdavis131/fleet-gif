@@ -5,6 +5,7 @@ name = "fleet-gif-core"
 # See packaging/CRATES-IO.md for the owner publish checklist.
 version = "0.1.0"
 edition = "2021"
+default-run = "fleet-gif"
 # Floor is std File::try_lock (stable 1.89), the cross-platform
 # check-in lock (flock(2) Unix / LockFileEx Windows). The standalone
 # grid renderer (../main.rs, install.sh) still builds on rustc >= 1.70.
