@@ -699,16 +699,20 @@ fn append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)
 // ---- Human-first default rendering (FLEET_MICRO=1 = old grid exactly) ----
 // Canvas ~400px wide for phones. Header counts are exact and never clipped:
 // the canvas widens past 400 only if a count makes a header line longer.
-// WORKING is total working (stdout W parity); STALE is its >15m subset,
-// shown on line 3 and as its own row word. Named rows cap at 18,
+// Dogfood 2026-12-20: header WORKING = fresh only (stale shown apart,
+// so header counts sum to the rows a human counts); the status word is
+// NOT repeated per row (shape+color+band order+legend carry it) -- that
+// column cost 120px and truncated lane names (DOCKER-TAILS..). Freed
+// width shows the full lane + waiting age, and needs/failed rows get an
+// ask line from the note (the decision, not just who). Named rows cap 18,
 // exception-first; each band's remainder is one "+N MORE <WORD>" summary
 // row, so every lane is accounted for in exact counts. Done is one row.
 fn micro_mode()->bool{std::env::var("FLEET_MICRO").map(|v|v=="1").unwrap_or(false)}
 const HUMAN_W:usize=400;
 const HUMAN_NAMED_CAP:usize=18;
 const ROW_H:usize=20; const ROW_PITCH:usize=22; const ROW_MARGIN:usize=8;
-const HUMAN_HEADER_H:usize=72; const LEGEND_H:usize=68;
-const WORD_X:usize=42; const LANE_X:usize=162; // shape zone, then status word column
+const HUMAN_HEADER_H:usize=72; const LEGEND_H:usize=56;
+const WORD_X:usize=42; // shape zone, then lane/ask text (no status-word column)
 #[derive(Clone,Copy,PartialEq)]
 enum Band{Needs,Failed,Blocked,Stale,Expired,Working,Done}
 impl Band{
@@ -720,14 +724,37 @@ impl Band{
         Band::Stale=>7,Band::Expired=>7,Band::Working=>2,Band::Done=>3}}
 }
 #[derive(Clone)]
-struct HRow{band:Band,word:String,label:String,count:usize,summary:bool,
-    members:Vec<(String,String)>,c:Checkin}
-fn lane_label(c:&Checkin,width:usize)->String{
-    let full=format!("{}/{}",c.agent,c.lane).to_ascii_uppercase();
-    let avail=(width.saturating_sub(ROW_MARGIN+LANE_X))/12; // scale2 advance 12
-    if full.chars().count()<=avail{full}
+struct HRow{band:Band,label:String,count:usize,summary:bool,
+    members:Vec<(String,String)>,c:Checkin,age:String,note_row:bool}
+fn trunc_label(full:&str,avail:usize)->String{
+    if full.chars().count()<=avail{full.to_string()}
     else{let cut:String=full.chars().take(avail.saturating_sub(2)).collect();
-        format!("{}..",cut.trim_end_matches(['-','/','.','_']))}}
+        format!("{}..",cut.trim_end_matches(['-','/','.','_',' ']))}}
+fn lane_label(c:&Checkin,width:usize)->String{
+    // reserve 5 chars right for the age (" 154M" / " 3D")
+    let avail=(width.saturating_sub(ROW_MARGIN+WORD_X))/12-5;
+    trunc_label(&format!("{}/{}",c.agent,c.lane).to_ascii_uppercase(),avail)}
+fn age_label(now:i64,ts:i64)->String{
+    let m=((now-ts).max(0))/60;
+    if m<60{format!("{}M",m)}else if m<2880{format!("{}H",m/60)}
+    else{format!("{}D",m/1440)}}
+fn ask_label(note:&str,width:usize)->String{
+    // The decision, in-frame: prefer the explicit TAP: ask, else the note.
+    let lower=note.to_ascii_lowercase();
+    let start=lower.find("tap:").map(|i|i+4)
+        .or_else(||lower.find(" tap ").map(|i|i+5)).unwrap_or(0);
+    let mut clean=String::new();
+    for ch in note[start..].chars(){
+        let u=ch.to_ascii_uppercase();
+        let c=if u.is_ascii_alphanumeric()||" -/.:+>".contains(u){u}else{' '};
+        if c!=' '||!clean.ends_with(' '){clean.push(c);}}
+    let clean=clean.trim().to_string();
+    if clean.is_empty(){return String::new();}
+    let avail=(width.saturating_sub(ROW_MARGIN+WORD_X))/12;
+    if clean.chars().count()<=avail{clean}
+    else{let cut:String=clean.chars().take(avail.saturating_sub(2)).collect();
+        let cut=match cut.rfind(' '){Some(i) if i+6>=avail=>&cut[..i],_=>&cut};
+        format!("{}..",cut.trim_end())}}
 fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
     let sorted=sorted_cells(cells,now);
     let mut bands:[Vec<Checkin>;7]=Default::default();
@@ -773,25 +800,35 @@ fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
         }else{
             let (v,f)=by_age.split_at(q);
             (v.to_vec(),f.to_vec())};
-        vis.sort_by(|x,y|x.agent.cmp(&y.agent).then(x.lane.cmp(&y.lane)));
+        // Exceptions: oldest waiting first (who has waited longest is the
+        // priority signal; alphabetical buried it). Others: identity order.
+        if b>2{vis.sort_by(|x,y|x.agent.cmp(&y.agent).then(x.lane.cmp(&y.lane)));}
         for c in vis{
-            out.push(HRow{band:band_of[b],word:band_of[b].word().into(),
+            let ask=if b<=1{ask_label(&c.note,width)}else{String::new()};
+            out.push(HRow{band:band_of[b],
                 label:lane_label(&c,width),count:1,summary:false,
-                members:vec![(c.agent.clone(),c.lane.clone())],c});}
+                members:vec![(c.agent.clone(),c.lane.clone())],
+                age:age_label(now,c.ts),note_row:false,c:c.clone()});
+            if !ask.is_empty(){
+                out.push(HRow{band:band_of[b],label:ask,
+                    count:0,summary:false,members:Vec::new(),age:String::new(),
+                    note_row:true,c});}}
         if !fold.is_empty(){
             let oldest=fold.iter().map(|c|c.ts).min().unwrap();
             let d=summary(&fold,names[b].0,names[b].1,oldest);
             let more_word=if b==0{"NEED YOU"}else{band_of[b].word()};
-            out.push(HRow{band:band_of[b],word:String::new(),
+            out.push(HRow{band:band_of[b],
                 label:format!("+{} MORE {}",fold.len(),more_word),
-                count:fold.len(),summary:true,members:d.members,c:d.c});}}
+                count:fold.len(),summary:true,members:d.members,
+                age:age_label(now,oldest),note_row:false,c:d.c});}}
     if !bands[6].is_empty(){
         let newest=bands[6].iter().map(|c|c.ts).max().unwrap();
         let d=summary(&bands[6],"done","done",newest);
         let n=bands[6].len();
-        out.push(HRow{band:Band::Done,word:String::new(),
+        out.push(HRow{band:Band::Done,
             label:format!("DONE {} {}",n,if n==1{"LANE"}else{"LANES"}),
-            count:n,summary:true,members:d.members,c:d.c});}
+            count:n,summary:true,members:d.members,age:String::new(),
+            note_row:false,c:d.c});}
     out}
 fn human_header_lines(cells:&[Checkin],now:i64,errors:usize)->(String,String,String){
     let k=counts(cells,now);
@@ -812,7 +849,7 @@ fn human_header_lines(cells:&[Checkin],now:i64,errors:usize)->(String,String,Str
     let mut t2:Vec<String>=Vec::new();
     if k.failed>0{t2.push(format!("{} FAILED",k.failed));}
     t2.push(format!("{} BLOCKED",k.blocked));
-    t2.push(format!("{} WORKING",k.working));
+    t2.push(format!("{} WORKING",k.working-k.stale)); // fresh only; stale apart below
     let mut t3:Vec<String>=vec![format!("{} DONE",k.done)];
     if k.stale>0{t3.push(format!("{} STALE",k.stale));}
     if k.expired>0{t3.push(format!("{} EXPIRED",k.expired));}
@@ -845,7 +882,8 @@ fn human_sig(l:&HLayout)->String{ // layout identity; mode-distinct from micro s
     for b in format!("human {}x{} h{};",l.width,l.height,l.header_h).bytes(){
         h^=b as u64;h=h.wrapping_mul(0x100000001b3);}
     for r in &l.rows{
-        for b in format!("{}:{}:{};",r.band.word(),r.count,r.summary).bytes(){
+        for b in format!("{}:{}:{}:{};",r.band.word(),r.count,r.summary,
+            if r.note_row{&r.label}else{""}).bytes(){
             h^=b as u64;h=h.wrapping_mul(0x100000001b3);}
         for (a,lane) in &r.members{
             for b in format!("{}/{};",a,lane).bytes(){
@@ -905,18 +943,18 @@ fn human_header_pixels(l:&HLayout,cells:&[Checkin],now:i64,errors:usize,t:&Theme
     px}
 fn human_row_pixels(l:&HLayout,row:&HRow,frame:usize,t:&Theme)->Vec<u8>{
     let mut fill=row.band.color();
-    if frame%2==1&&row.band==Band::Working{fill=8;}      // pulse
-    if frame%2==1&&row.band==Band::Needs{fill=1;}        // flash
+    if frame%2==1&&row.band==Band::Working&&!row.note_row{fill=8;} // pulse
+    // No needs-you flash inversion: it made the decision text unreadable
+    // half the loop (dogfood). Urgency is header+order+shape, steady.
     let ink=text_on(fill,t);
     let mut px=vec![0u8;l.width*ROW_H];
     fill_rect(&mut px,l.width,ROW_MARGIN,0,l.width-2*ROW_MARGIN,ROW_H,fill);
     rect_border(&mut px,l.width,ROW_MARGIN,0,l.width-2*ROW_MARGIN,ROW_H,10);
-    draw_shape(&mut px,l.width,row.band,ROW_MARGIN+6,3,ink);
-    if row.word.is_empty(){ // summary / done row: "+N MORE BLOCKED", "DONE 57 LANES"
-        draw_text(&mut px,l.width,&row.label,WORD_X,5,2,ink);
-    }else{
-        draw_text(&mut px,l.width,&row.word,WORD_X,5,2,ink);
-        draw_text(&mut px,l.width,&row.label,LANE_X,5,2,ink);}
+    if !row.note_row{draw_shape(&mut px,l.width,row.band,ROW_MARGIN+6,3,ink);}
+    draw_text(&mut px,l.width,&row.label,WORD_X,5,2,ink);
+    if !row.age.is_empty(){
+        let ax=l.width-ROW_MARGIN-4-text_w(&row.age,2);
+        draw_text(&mut px,l.width,&row.age,ax,5,2,ink);}
     px}
 fn human_legend_pixels(l:&HLayout)->Vec<u8>{
     // Chip (actual theme color) + word, two scale-2 lines: color names
@@ -927,7 +965,7 @@ fn human_legend_pixels(l:&HLayout)->Vec<u8>{
                vec![Band::Stale,Band::Expired],
                vec![Band::Working,Band::Done]];
     for (li,line) in lines.iter().enumerate(){
-        let y=8+li*20;
+        let y=6+li*16;
         let mut x=12usize;
         for band in line.iter().copied(){
             fill_rect(&mut px,l.width,x,y,14,12,band.color());
@@ -955,8 +993,8 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
         gif.extend_from_slice(&[0x21,0xFE,sig.len() as u8]);
         gif.extend_from_slice(sig.as_bytes()); gif.push(0);}
     // Frame 0 is the whole story (static thumbnail / animation off), held
-    // longest; later frames only pulse working / flash needs-you.
-    // Frame 0 full; frames 1-3 are delta sub-rects (only pulse/flash rows
+    // longest; later frames only pulse working rows.
+    // Frame 0 full; frames 1-3 are delta sub-rects (only pulse rows
     // change), disposal=1. Same pixels, far fewer bytes (v1.2).
     for frame in 0..4{
         if frame==0{
@@ -968,7 +1006,7 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
             write_frame(&mut gif,0,0,l.width,l.height,&px,1,120);
         }else{
             let changed:Vec<usize>=l.rows.iter().enumerate()
-                .filter(|(_,r)|matches!(r.band,Band::Working|Band::Needs))
+                .filter(|(_,r)|r.band==Band::Working)
                 .map(|(i,_)|i).collect();
             if changed.is_empty(){
                 // 1x1 no-op frame keeps timing/loop shape
@@ -986,7 +1024,7 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
                 // Unchanged rows inside bbox: repaint from frame-0 pixels
                 // would need full canvas; instead fill gaps with bg+rows.
                 for (i,row) in l.rows.iter().enumerate(){
-                    if l.rows_y[i]>=y0&&l.rows_y[i]<y1&&!matches!(row.band,Band::Working|Band::Needs){
+                    if l.rows_y[i]>=y0&&l.rows_y[i]<y1&&row.band!=Band::Working{
                         let row_px=human_row_pixels(&l,row,0,t);
                         let off=(l.rows_y[i]-y0)*l.width;
                         px[off..off+l.width*ROW_H].copy_from_slice(&row_px);
@@ -1003,7 +1041,7 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
         cells.len(),l.rows.len(),l.width,l.height,gif.len(),any_red,any_amber,errors,now,
         k.needs,k.failed,k.blocked,k.working,k.done,k.stale,k.expired);
     if std::env::var("FLEET_VERBOSE").is_ok(){
-        for r in &l.rows{println!("{}/{} {} age={}s x{} {}",
+        for r in l.rows.iter().filter(|r|!r.note_row){println!("{}/{} {} age={}s x{} {}",
             r.c.agent,r.c.lane,r.c.status,now-r.c.ts,r.count,r.c.note);}}}
 fn human_append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)->bool{
     let (cells,errors)=load_cells_err(in_path);

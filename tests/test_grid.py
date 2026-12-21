@@ -24,8 +24,8 @@ try:
     open(jl, "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
     out = subprocess.run([binp, jl, gif, "1797523038"], check=True,
                          capture_output=True, text=True).stdout
-    # human default: 9 named rows + done collapsed to one = 10 rows, 400px
-    assert "cells=12 display=10 400x374 frames=4" in out, out
+    # human default: 9 named + 4 ask (2 needs + 2 failed) + done = 14 rows
+    assert "cells=12 display=14 400x450 frames=4" in out, out
     assert "triage=!2 F2 B2 W3 D3 S0" in out, out  # header counts, triage order
     # urgency sort: needs first, done last, regardless of input order
     lines=[l for l in out.splitlines() if l.startswith("demo/")]
@@ -35,7 +35,7 @@ try:
     # (needs-human) row directly under it, full width
     with Image.open(gif) as _im:
         _im.seek(0); _rgb=_im.convert("RGB")
-        assert _im.size==(400,374), _im.size
+        assert _im.size==(400,450), _im.size
     assert _rgb.getpixel((1,12))==(210,35,35)
     assert _rgb.getpixel((399,71))==(210,35,35)  # header band is 72 tall
     assert _rgb.getpixel((388,82))==(210,35,35), _rgb.getpixel((388,82))  # needs row fill
@@ -100,7 +100,7 @@ try:
     open(sjl,"w").write("\n".join(json.dumps(r) for r in rows)+"\n")
     o = subprocess.run([binp, sjl, sgif, "1797523038"], check=True,
                        capture_output=True, text=True).stdout
-    assert "cells=40 display=11" in o and "triage=!2 F0 B3 W5 D30" in o, o
+    assert "cells=40 display=13" in o and "triage=!2 F0 B3 W5 D30" in o, o
     assert "fleet/done done" in o and "x30" in o, o
     # --- K1 counterexample: frame 0 must be CURRENT triage in the normal
     # append path. Single lane, identity/order never moves, so only the

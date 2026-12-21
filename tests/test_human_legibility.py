@@ -27,7 +27,7 @@ FILL = {"needs": RED, "blocked": (215, 125, 25), "stale": AMBER,
         "working": GREEN, "done": (45, 95, 180)}
 # Human layout contract (main.rs): header 72, rows top 80, row h 20,
 # pitch 22, legend 48. Named cap 18; this fleet needs 16 named rows.
-HEADER_H, ROWS_TOP, ROW_H, ROW_PITCH, LEGEND_H = 72, 80, 20, 22, 68
+HEADER_H, ROWS_TOP, ROW_H, ROW_PITCH, LEGEND_H = 72, 80, 20, 22, 56
 WORD_X, LANE_X = 42, 162
 
 # 5x5 glyph templates (main.rs `glyph`), for OCR-ing words out of
@@ -124,15 +124,15 @@ try:
 
     # --- human default -------------------------------------------------
     gif, out = render("human.gif")
-    # 16 named rows (6 needs + 6 blocked + 1 stale + 3 fresh) + 1 done
-    # summary row = 17 display rows; 57 done lanes are ONE row.
-    n_rows = 17
+    # 16 named rows + 6 ask rows (one under each needs lane, dogfood
+    # 2026-12-20) + 1 done summary = 23 display rows.
+    n_rows = 23
     height = (ROWS_TOP + (n_rows - 1) * ROW_PITCH + ROW_H + 8
               + LEGEND_H)
     assert f"cells=73 display={n_rows} 400x{height} frames=4" in out, out
     assert "triage=!6 F0 B6 W4 D57 S1" in out, out  # machine dialect
     legend = [l for l in out.splitlines()[1:] if " age=" in l]
-    assert len(legend) == n_rows, legend
+    assert len(legend) == 17, legend  # ask rows are not lanes
     assert legend[-1].startswith("fleet/done done") \
         and "x57" in legend[-1], legend[-1]
     assert sum(" done " in l for l in legend) == 1, legend  # collapsed
@@ -152,15 +152,14 @@ try:
     # Plain-word header, OCR'd from pixels (scale 3 headline, scale 2
     # count lines; exact counts, stale named, clock in words' company).
     ocr(rgb, 12, 9, 3, "6 NEED YOU", RED)
-    ocr(rgb, 12, 34, 2, "6 BLOCKED  4 WORKING", RED)
+    ocr(rgb, 12, 34, 2, "6 BLOCKED  3 WORKING", RED)  # fresh only; stale apart
     ocr(rgb, 12, 52, 2, "57 DONE  1 STALE  15:57Z", RED)
 
     # Rows: urgency order by fill, status WORD + named lane per row.
-    expect = (["needs"] * 6 + ["blocked"] * 6 + ["stale"]
+    expect = (["needs"] * 12 + ["blocked"] * 6 + ["stale"]
               + ["working"] * 3 + ["done"])
-    words = {"needs": "NEEDS YOU", "blocked": "BLOCKED",
-             "stale": "STALE", "working": "WORKING"}
-    lanes = (["A0/NEED-0"] + [None] * 5 + ["A0/BLOCK-0"] + [None] * 5
+    lanes = (["A5/NEED-5", "SYNTHETIC"] + [None] * 10
+             + ["A5/BLOCK-5"] + [None] * 5
              + ["A0/STALE-0", "A0/FRESH-0", None, None, None])
     for i, band in enumerate(expect):
         y = ROWS_TOP + i * ROW_PITCH
@@ -168,20 +167,18 @@ try:
         assert fill == FILL[band], (i, band, fill)
         # row is a full-width band, not a cryptic cell
         assert rgb.getpixel((12, y + 2)) == FILL[band], (i, band)
-        if band in words:
-            ocr(rgb, WORD_X, y + 5, 2, words[band], FILL[band])
-        if lanes[i]:
-            ocr(rgb, LANE_X, y + 5, 2, lanes[i], FILL[band])
+        if lanes[i]:  # lane (or ask) at WORD_X; no status-word column
+            ocr(rgb, WORD_X, y + 5, 2, lanes[i], FILL[band])
     # Done collapsed: last row reads the exact count in words.
-    y_done = ROWS_TOP + 16 * ROW_PITCH
+    y_done = ROWS_TOP + 22 * ROW_PITCH
     ocr(rgb, WORD_X, y_done + 5, 2, "DONE 57 LANES", FILL["done"])
 
     # Legend footer in-frame: chip + plain word, both lines.
     legend_y = ROWS_TOP + (n_rows - 1) * ROW_PITCH + ROW_H + 8
     bg = rgb.getpixel((1, legend_y + LEGEND_H - 1))
-    ocr(rgb, 30, legend_y + 9, 2, "NEEDS YOU", bg)
-    ocr(rgb, 30, legend_y + 29, 2, "STALE", bg)
-    assert rgb.getpixel((13, legend_y + 9)) == RED  # needs chip
+    ocr(rgb, 30, legend_y + 7, 2, "NEEDS YOU", bg)
+    ocr(rgb, 30, legend_y + 39, 2, "WORKING", bg)
+    assert rgb.getpixel((13, legend_y + 7)) == RED  # needs chip
 
     # --- micro opt-in: smaller, coded, never the default ---------------
     mgif, mout = render("micro.gif", micro=True)
@@ -206,7 +203,7 @@ try:
 
     print(f"test_human_legibility PASS human 400x{height} "
           f"({os.path.getsize(gif)}B) header '6 NEED YOU' / "
-          "'6 BLOCKED  4 WORKING' / '57 DONE  1 STALE' OCR'd from "
+          "'6 BLOCKED  3 WORKING' / '57 DONE  1 STALE' OCR'd from "
           f"frame 0; {n_rows} rows (16 named + DONE 57 LANES); "
           f"micro opt-in 170x146 coded '!6B6W4D57S1' "
           f"({os.path.getsize(mgif)}B); alt plain words "
