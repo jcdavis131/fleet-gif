@@ -17,6 +17,38 @@ short kebab-case task name, unique per concurrent task, stable for
 the whole task. One cell per `agent`+`lane`; latest check-in wins.
 Never invent a new lane per update.
 
+## Asks: TAP, propose, url, ack (v2.0.0, all harnesses)
+
+Every adapter below teaches the same four moves; only the agent name
+changes:
+
+- **TAP ask in the note.** `needs_human`/`failed` notes render as the
+  ask row under the lane; `blocked` gets an ask row only for a named
+  TAP ask. Write the exact human action:
+  `checkin.sh <agent> <lane> needs_human "TAP: approve budget < $5?"`.
+  Never write a TAP for an action you do not want taken.
+- **Propose the decision, same question.**
+  `decision.sh propose --id <stable-id> --agent <agent> --lane <lane>
+  --question "<same question>" --scope "<exact scope>"
+  --option "yes|Yes|<consequence>" --evidence "ci:<run>"
+  --expires-in 86400`. Only a pending, unexpired, same-question
+  proposal covers a `needs_human` lane; expired/decided/different
+  proposals never hide a live ask — re-propose. Checkable evidence
+  or the item is demoted (still visible).
+- **Tap target `url`/`session`.** Rows may carry
+  `"url":"https://…/session/…"` or `"session":"<id>"` (repeat on
+  every check-in; latest row wins). `checkin.sh` has no `--url`
+  flag — append the JSONL row yourself if you want the link.
+  HTTPS/session only; mutate-looking links (`/approve`,
+  `?action=delete`, webhooks, signed action links) are blocked.
+  Link the session page, never the action: opening the board must
+  never be the approval.
+- **Ack is the human's.** `decision.sh ack|claim|snooze <id>` are
+  human handling events (ack/claim never hide, snooze defers ≤7d).
+  An agent never acks/claims/snoozes its own proposal. Command ack
+  (`command.sh ack --seq <n> --from <agent>`) is the separate
+  consume-a-command move in the poll/ack loop below.
+
 ## Per-harness snippets (examples/adapters/)
 
 | harness | file | mechanism |
@@ -59,8 +91,11 @@ Generic worker footer:
 ```text
 Fleet check-in (required): run at start, on block, and at end —
 /path/to/fleet-gif/checkin.sh <agent> <lane> working|blocked|done|failed "<one-line note>"
-Use needs_human only when a human decision is the blocker.
+Use needs_human only when a human decision is the blocker, with the
+exact ask: needs_human "TAP: <action>?" and a matching
+decision.sh propose (same question, scope, options, evidence, expiry).
 Re-check working at least every ~15 min. Never fake freshness.
+Never ack/snooze your own proposal; ack is the human's.
 ```
 
 Subagent spawn message:
@@ -92,11 +127,18 @@ Seed every lane at dispatch; end of swarm every lane terminal.
   Corrections are new check-ins; latest wins.
 - Done must name next (micro wire) or the lane proposes a question
   lane. See `docs/PROTOCOL.md`.
+- Needs-human = TAP ask in the note + a same-question proposal
+  (`decision.sh propose`); a stale/expired proposal does not cover
+  the lane. Tap targets are https session pages only, repeated on
+  every check-in row; never an approve/action link.
+- Never ack/claim/snooze your own decision proposal.
 
 ## Conductor triage playbook
 
 1. Header red → `needs_human`/`failed` lanes first; those are the
-   only interruptions. Surface the exact ask from the JSONL note.
+   only interruptions. Surface the exact TAP ask + proposal card,
+   not just the lane name. Ack/claim/snooze only as the human (or on
+   the human's explicit word, naming the actor).
 2. Magenta `S` (working, silent >60 min) → inspect/reassign/close;
    append `failed` or new-owner check-in. Never refresh another
    agent's timestamp.

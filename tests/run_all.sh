@@ -31,4 +31,9 @@ python3 tests/test_hotspots.py
 python3 tests/test_bench_formats.py
 python3 tests/test_shine.py
 python3 tests/test_v12.py
+python3 tests/test_v2_decision.py
+python3 tests/test_v2_hotspots.py
+python3 tests/test_v2_visual.py
+python3 tests/test_false_green.py
+python3 tests/test_stale_boundaries.py
 echo "ALL PASS"

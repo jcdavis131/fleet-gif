@@ -86,12 +86,20 @@ assert "$500.00/h" in top["explain"] and "blast" in top["explain"]
 assert top["delay_cost_so_far"] == 500.0  # waited 1h
 legacy = next(i for i in q if i["id"] == "legacy")
 assert "unknown" in legacy["cost_of_delay_source"]  # honest, not invented
-# needs_human lane with no proposal surfaces; covered lane does not dup
+# needs_human lane with no proposal surfaces; covered lane does not dup.
+# v2 killed lane-only coverage: a proposal covers only the same
+# question, short asks included -- the covered lane's note is "n", so
+# only a proposal asking "n?" covers it; a different question on the
+# same lane leaves the short ask surfaced (never hidden).
 chk = [lane("w", "ask", "needs_human", note="sign in?"),
        lane("w", "covered", "needs_human")]
-q2 = D.queue([prop("p1", agent="w", lane="covered")], chk, NOW)
+q2 = D.queue([prop("p1", agent="w", lane="covered", question="n?")],
+             chk, NOW)
 assert [i["id"] for i in q2].count("checkin:w/ask") == 1
 assert "checkin:w/covered" not in [i["id"] for i in q2]
+q2 = D.queue([prop("p1", agent="w", lane="covered")], chk, NOW)
+assert "checkin:w/covered" in [i["id"] for i in q2], \
+    "different-question proposal must not hide a short ask"
 # deterministic tie-break
 assert D.queue(events, [], NOW) == D.queue(list(events), [], NOW)
 
@@ -345,10 +353,21 @@ with tempfile.TemporaryDirectory() as td:
                             "path": "/home/user/important.txt",
                             "owner": "a/x"}))
     assert not ok and any("own temp" in r for r in reasons), reasons
+    # v2 killed declaration-only ownership: the temp path must carry
+    # the actor/lane slug (a/x -> a-x) or a matching owner file; an
+    # owner string matching the actor proves nothing on its own.
+    ok, reasons = check(action="delete-own-temp", question="Clean temp?",
+                        scope="one scratch file",
+                        **auto_kw(action_params={
+                            "path": os.path.join(td, "fleet",
+                                                 "scratch.bin"),
+                            "owner": "a/x"}))
+    assert not ok and any("slug" in r for r in reasons), reasons
     ok, _ = check(action="delete-own-temp", question="Clean temp?",
                   scope="one scratch file",
                   **auto_kw(action_params={
-                      "path": "/tmp/fleet/scratch.bin", "owner": "a/x"}))
+                      "path": os.path.join(td, "a-x", "scratch.bin"),
+                      "owner": "a/x"}))
     assert ok
     ok, reasons = check(action="retry-idempotent-read",
                         question="Retry?", scope="one read retry",

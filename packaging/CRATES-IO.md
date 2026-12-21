@@ -51,7 +51,7 @@ on crates.io at publish time; first publish claims the name permanently.
 cargo login            # paste token; stored in ~/.cargo/credentials.toml
 
 # 2. Decide the crate version. Cargo.toml currently says 0.1.0,
-#    independent of the fleet-gif product version (v0.5.0). If bumping,
+#    independent of the fleet-gif product version (v2.0.0). If bumping,
 #    edit rust/Cargo.toml and regenerate rust/Cargo.lock in the same
 #    commit (cargo update -p fleet-gif-core --precise <version> is not
 #    needed; any cargo build rewrites the lock entry).

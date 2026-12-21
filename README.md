@@ -4,21 +4,25 @@
 no daemon, no account, no network. Silence renders as a stall, never as
 progress.**
 
-![Synthetic fleet demo, 36 lanes, human-first: header reads 2 NEED YOU, 1 FAILED, 2 BLOCKED, 6 WORKING, 25 DONE; one named row per exception and working lane (NEEDS YOU synthetic/license, NEEDS YOU synthetic/sign-in, FAILED synthetic/predict, BLOCKED synthetic/fanout, BLOCKED synthetic/gpu-queue, then working lanes), 25 done collapsed to one DONE 25 LANES row, legend footer](assets/demo.gif)
+![Synthetic fleet demo, 36 lanes, human-first: header reads 2 NEED YOU, 1 FAILED, 2 BLOCKED, 6 WORKING, 25 DONE, DEC 17 16:05Z; exceptions oldest-waiting first with an ask row under each needs-you/failed lane (synthetic/sign-in, synthetic/license, synthetic/predict, then blocked synthetic/gpu-queue, synthetic/fanout, then working lanes), 25 done collapsed to one DONE 25 LANES row, shape-plus-word legend footer](assets/demo.gif)
 
 *First frame is the whole story, no codebook: the header says
 "2 NEED YOU" in words, every exception and working lane is a named
-row with its status word, and 25 done lanes collapse to one row.
-Red header = act now. The old cryptic micro grid is opt-in only
-(`FLEET_MICRO=1`; rust crate: `FLEET_GIF_MICRO=1`).*
+row (shape + color + band order, full lane name + waiting age; the
+ask itself on the row under each needs-you/failed lane), and 25 done
+lanes collapse to one row. Red header = act now. The old cryptic
+micro grid is opt-in only (`FLEET_MICRO=1`; rust crate:
+`FLEET_GIF_MICRO=1`).*
 
 ![Mobile flowchart board (synthetic example): triage header 1 needs-human, 1 failed, 1 blocked, 5 working, 5 done, then one large-text cell per component in stage order](assets/flowchart.gif)
 
 > Demo GIFs above are synthetic, labelled as such.
 > `assets/demo.gif` renders the synthetic 36-lane fleet in
-> `assets/demo-checkins.jsonl` at a fixed timestamp, native size
-> 400×398, 36,403 B, hero theme — no upscaling: what you see is
-> what a real fleet GIF looks like.
+> `assets/demo-checkins.jsonl` at a fixed timestamp (1797523500,
+> DEC 17 16:05Z) with the current renderer, native size
+> 400×472, 16,837 B, hero theme — no upscaling: what you see is
+> what a real fleet GIF looks like. Alt-text sidecars:
+> `assets/demo.gif.alt.txt` / `assets/demo.gif.alt.json`.
 > `assets/flowchart.gif` is the synthetic `examples/flowchart.spec.json`
 > board, mobile 400 px, 45,928 B, with alt-text sidecars
 > (`assets/flowchart.gif.alt.txt`). Real fleets generate their own
@@ -30,24 +34,31 @@ glanceable image:
 
 - **Triage first, in plain words.** The header answers, in order:
   who needs me ("2 NEED YOU"), what's failed/blocked, what's moving,
-  what's done, what's stale — exact counts plus a `HH:MMZ` freshness
-  stamp. Green = all clear, yellow = blocked/stalled, red = a human
-  is needed or a lane failed. (The coded `!2 F1 B2 W6 D25` form
-  survives only as the machine signature / stdout triage line and
-  the opt-in micro grid.)
+  what's done, what's stale/expired — exact counts, each lane counted
+  exactly once across the three lines (`WORKING` is fresh-only, stale
+  apart), plus a dated freshness stamp (`DEC 17 16:05Z`). Green = all
+  clear, yellow = blocked/stale/expired, red = a human is needed or a
+  lane failed. (The coded `!2F1B2W6D25S0X0` form survives only as the
+  machine signature / stdout triage line and the opt-in micro grid.)
 - **Named rows, sorted by urgency, not activity.** One row per
-  exception/working/stale lane — status word + `agent/lane` — ordered
-  `needs_human → failed → blocked → stale working → working → done`;
-  completions never bury problems, and done always collapses to one
+  exception/working/stale/expired lane — full `agent/lane` + waiting
+  age — ordered `needs_human → failed → blocked → stale → expired →
+  working → done`, exceptions oldest-waiting first. Needs-you/failed
+  lanes get an ask row under them (the note, or its `TAP: <ask>`;
+  blocked lanes only for a named `TAP:` ask; a negated "do not tap:
+  merge" shows the whole note, never the inverted ask). Completions
+  never bury problems, and done always collapses to one
   "DONE n LANES" row. A check-in that changes triage (header counts
   or header color) or row layout compacts (full re-render);
-  same-triage updates append partial frames.
-- **Blocked ≠ needs-human, by word + shape, not just color.** Every
-  row carries its status word (`NEEDS YOU` / `FAILED` / `BLOCKED` /
-  `STALE` / `WORKING` / `DONE`) plus a shape: needs-human = double
-  frame + `!` (waiting on *you*); blocked = pause bars (waiting on
-  someone else); failed = X; stale = dotted frame + clock. A legend
-  footer repeats chip + word in-frame, in every theme.
+  same-triage updates append partial frames (ages freeze at the
+  stamp, bounded by the compaction age threshold).
+- **Blocked ≠ needs-human, by shape + legend word, not just color.**
+  The status word is not repeated per row (that column truncated lane
+  names); shape + fill + band order carry it, and the legend footer
+  repeats chip + plain word in-frame, in every theme: needs-human =
+  double frame + `!` (waiting on *you*); blocked = pause bars
+  (waiting on someone else); failed = X; stale = dotted frame +
+  clock; expired = grey solid frame + X (ended, not silent-working).
 - **First frame counts — and stays current.** Frame 0 (held longest) is
   the whole story — plain-word header + urgency-sorted named rows, steady, no
   pulse/flash inversion — so a static thumbnail or animation-off view
@@ -99,6 +110,36 @@ glanceable image:
   2.1-token form exists but drops fields (lossy); do not headline it.
   Bytes and methodology:
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## What's new in v2.0.0 — honest asks, tappable safely, false-green gates
+
+**The ask is on the board.** Needs-you/failed rows carry their ask
+line; blocked rows carry one when the note names `TAP: <ask>`
+(negation-guarded — "do not tap: merge" never renders as "MERGE";
+`< $ % ?` survive). Header counts each lane once, `WORKING` is
+fresh-only, the stamp is dated, exceptions sort oldest-waiting
+first, and stale (dotted clock) vs expired (grey framed X) differ by
+shape, word, and fill in the 56px legend. **Decisions that cannot
+hide a live ask:** a `needs_human` check-in is covered only by a
+pending, unexpired proposal for the same question; synthesized cards
+record the proposal first (`propose --from-checkin`, question-hash
+checked) and only then act; ack/claim/snooze are hash-bound human
+events (ack/claim never hide, snooze defers ≤7d, MTTA measured);
+auto-unblock params are verified, not just declared, with a global
+per-fingerprint attempt cap; ranking anti-gaming demotes
+uncheckable-evidence claims and surfaces duplicate lanes/earliest
+expiry. **Tap safely** (`hotspots@2`, [docs/HOTSPOTS.md](docs/HOTSPOTS.md)):
+https/session only (plain http rejected), mutate-looking GETs
+(`/approve`, `?action=delete`, webhooks, signed action links) blocked
+— opening the board is never the approval — softer shapes warned in
+the manifest; ask rows tap to their lane, summary rows expose member
+targets/segments, the HTML board is the scalable SVG at ≥44px tap
+rows with auto-refresh. **False-green gates:** a ≥3,000-case
+logic-level mutation suite + mutant kill + stale-boundary edges
+(`bench_scorecard.py`, [docs/SCORECARD.md](docs/SCORECARD.md)) — machine
+tiers only; the human 3-second tier stays **UNMEASURED** until the
+study is run with real people. Flowchart expired-only boards now read
+WARN, never OK.
 
 ## What's new in v1.2 — honest expiry, smaller GIF
 
@@ -442,8 +483,9 @@ and the human-first gallery in `examples/themes/`.
   objects shadowing a field) render as a red error row, never
   first-wins; other bad rows likewise render red, never green. A note
   merely quoting JSON is fine (escaped quotes are respected).
-- Human rows cap at 18 named + per-band summaries + one done row
-  (≤24 rows); at scale quota is exception-first (above). Header
+- Human rows cap at 18 named + ask rows (needs/failed, cap-exempt)
+  + per-band summaries + one done row (≤43 display rows); at scale
+  quota is exception-first (above). Header
   counts are exact when the header is shown (default); hiding the
   header hides them. Micro mode (`FLEET_MICRO=1`) is the old
   4-column grid (theme-configurable, 60-cell cap, cell index

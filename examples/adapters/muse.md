@@ -21,7 +21,10 @@ Fleet check-in (required): first action run
 and before your final report run the same command with
 done|blocked|failed|needs_human and a one-line evidence note.
 Re-check working at least every ~15 min. Use needs_human only
-when a human decision is the blocker. Never fake freshness.
+when a human decision is the blocker, with the exact ask:
+needs_human "TAP: <action>?" plus a matching decision.sh propose
+(same question/scope/options/evidence/expiry). Never ack/snooze
+your own proposal; ack is the human's. Never fake freshness.
 ```
 
 Use a distinct `<lane>` per subagent (short kebab-case, stable for
@@ -72,3 +75,28 @@ Conductor side: issue `redirect`/`kill` with `--require-known` (fresh
 check-in required, checked under lock) and confirm with
 `command.sh status --seq <seq>`; re-issuing an acked/expired `--id`
 errors explicitly -- use a new `--id` for a new delivery.
+
+## Asks: TAP, propose, url, ack (v2.0.0)
+
+- **TAP ask:** `needs_human`/`failed` notes render as the ask row
+  under your lane; `blocked` only for a named TAP ask. Write the
+  exact human action:
+  `/path/to/fleet-gif/checkin.sh muse <lane> needs_human "TAP: approve <exact scope>?"`
+  Never write a TAP for an action you do not want taken.
+- **Propose:** record the decision with the same question —
+  `/path/to/fleet-gif/decision.sh propose --id <stable-id> --agent muse --lane <lane> --question "<same question>" --scope "<exact scope>" --option "yes|Yes|<consequence>" --option "no|No|<consequence>" --evidence "ci:<run>" --expires-in 86400`.
+  Only a pending, unexpired, same-question proposal covers your
+  `needs_human` lane; expired/decided/different never hides a live
+  ask — re-propose. Uncheckable evidence demotes, never hides.
+- **url/session tap target:** a check-in row may carry
+  `"url":"https://…/session/…"` or `"session":"<id>"`, repeated on
+  every check-in (latest row wins; omitting expires the link).
+  `checkin.sh` has no `--url` flag — append the JSONL row yourself
+  for a tap target. HTTPS/session only; `/approve`,
+  `?action=delete`, webhook, and signed action links are blocked.
+  Link the session page, never the action.
+- **Ack:** `decision.sh ack|claim|snooze <id>` are human handling
+  events (ack/claim never hide; snooze defers ≤7d). Never ack,
+  claim, or snooze your own proposal. This is separate from
+  `command.sh ack --seq <seq> --from muse` above, which consumes
+  a command addressed to you.

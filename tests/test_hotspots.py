@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Hotspot companions: layout parity with the human GIF, link allowlist
-+ escaping, coordinate bounds/no-overlap, QR encoder vectors.
+"""Hotspot companions (v2, schema fleet-gif/hotspots@2): layout parity
+with the human GIF (ask rows, 56px legend, dated stamp, fresh-only
+WORKING), https-only link allowlist + mutate-looking-GET blocking,
+escaping, coordinate bounds/no-overlap, QR encoder vectors.
+Fresh-render parity against main.rs lives in tests/test_v2_hotspots.py;
+this file pins the shipped demo asset + the companion contract.
 
 Stdlib only. QR matrix hashes below were cross-verified bit-for-bit
 against the reference `qrcode` library (byte mode, ECC M, mask chosen
@@ -51,13 +55,30 @@ def assert_geometry(m):
             overlap = (a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
                        and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"])
             assert not overlap, (a, b)
-    # hotspots are exactly the linked rows, same rectangles
-    assert [h["index"] for h in m["hotspots"]] == \
-        [r["index"] for r in m["rows"] if r["href"]]
-    for h in m["hotspots"]:
-        r = m["rows"][h["index"]]
-        assert (h["x"], h["y"], h["w"], h["h"]) == \
-            (r["x"], r["y"], r["w"], r["h"])
+    assert m["schema"] == "fleet-gif/hotspots@2"
+    assert m["geometry"]["legend_h"] == 56
+    assert m["geometry"]["legend_y"] + 56 == H
+    # v2 hotspots: every linked named/ask row is a hotspot with the
+    # row's exact rectangle; a multi-lane summary row is segmented
+    # per member (segments partition the row rect, never overlap)
+    # or, when segments would be too narrow, exposes targets only.
+    for r in m["rows"]:
+        hs_row = [h for h in m["hotspots"] if h["index"] == r["index"]]
+        if r["href"]:
+            assert len(hs_row) == 1, r
+            h = hs_row[0]
+            assert (h["x"], h["y"], h["w"], h["h"]) == \
+                (r["x"], r["y"], r["w"], r["h"]), (h, r)
+            assert h["href"] == r["href"] and not h["summary"]
+        elif r["targets"] and r["w"] // len(r["targets"]) >= hs.ROW_H:
+            assert len(hs_row) == len(r["targets"]), r
+            assert sum(h["w"] for h in hs_row) == r["w"]
+            assert all(h["summary"] and h["y"] == r["y"]
+                       and h["h"] == r["h"] for h in hs_row)
+            assert [h["href"] for h in hs_row] == \
+                [t["href"] for t in r["targets"]]
+        else:
+            assert hs_row == [], (r, hs_row)
 
 
 class _Areas(HTMLParser):
@@ -86,8 +107,24 @@ def main():
     gif_w, gif_h = struct.unpack("<HH", head[6:10])
     assert (m["image"]["width"], m["image"]["height"]) == (gif_w, gif_h), \
         (m["image"], gif_w, gif_h)
-    assert len(m["rows"]) == 12
-    assert [r["y"] for r in m["rows"]] == [80 + 22 * i for i in range(12)]
+    # v2: 11 named rows + 3 ask rows (2 needs + 1 failed; blocked
+    # notes name no TAP ask) + 1 done summary = 15 display rows.
+    assert len(m["rows"]) == 15
+    assert [r["y"] for r in m["rows"]] == [80 + 22 * i for i in range(15)]
+    assert (gif_w, gif_h) == (400, 472)
+    assert m["header_lines"] == ["2 NEED YOU",
+                                  "1 FAILED  2 BLOCKED  6 WORKING",
+                                  "25 DONE  DEC 17 16:04Z"]
+    assert m["counts"]["expired"] == 0
+    assert m["counts"]["working_fresh"] == 6
+    # exceptions oldest-waiting first, ask row under its lane
+    assert [r["label"] for r in m["rows"][:8]] == [
+        "SYNTHETIC/SIGN-IN", "SYNTHETIC EXAMPLE SIGN-IN..",
+        "SYNTHETIC/LICENSE", "SYNTHETIC EXAMPLE LICENSE..",
+        "SYNTHETIC/PREDICT", "SYNTHETIC EXAMPLE GREEDY..",
+        "SYNTHETIC/GPU-QUEUE", "SYNTHETIC/FANOUT"]
+    assert [r["note_row"] for r in m["rows"][:6]] == \
+        [False, True, False, True, False, True]
     assert m["rows"][-1]["label"] == "DONE 25 LANES"
     assert m["rows"][-1]["summary"] and m["rows"][-1]["href"] is None
     assert_geometry(m)
@@ -103,28 +140,43 @@ def main():
              url="https://example.com/need"),
     ]
     m = manifest(fleet)
+    # needs/failed each get an ask row (note "n"); blocked without a
+    # named TAP ask does not. Header counts each lane once, WORKING
+    # is fresh-only with STALE apart, stamp is dated.
     assert [r["lane"] for r in m["rows"]] == \
-        ["needs", "failed", "blocked", "stale", "fresh", "done1"]
+        ["needs", "needs", "failed", "failed", "blocked", "stale",
+         "fresh", "done1"]
     assert [r["word"] for r in m["rows"]] == \
-        ["NEEDS YOU", "FAILED", "BLOCKED", "STALE", "WORKING", ""]
+        ["NEEDS YOU", "NEEDS YOU", "FAILED", "FAILED", "BLOCKED",
+         "STALE", "WORKING", ""]
+    assert [r["note_row"] for r in m["rows"]] == \
+        [False, True, False, True, False, False, False, False]
+    assert m["header_lines"] == ["1 NEEDS YOU",
+                                  "1 FAILED  1 BLOCKED  1 WORKING",
+                                  "1 DONE  1 STALE  DEC 17 16:04Z"]
     assert m["rows"][0]["href"] == "https://example.com/need"
-    assert m["rows"][3]["href"] == "session:sess-stale"
-    assert m["rows"][3]["session"] == "sess-stale"
+    assert m["rows"][1]["href"] == "https://example.com/need"  # ask row
+    assert m["rows"][5]["href"] == "session:sess-stale"
+    assert m["rows"][5]["session"] == "sess-stale"
     # single-member DONE summary inherits its lane's link (honest target)
-    assert m["rows"][5]["href"] == "https://example.com/d"
+    assert m["rows"][7]["href"] == "https://example.com/d"
     assert_geometry(m)
 
-    # 3. Cap: 40 needs_human -> 18 named + '+22 MORE NEED YOU' summary;
-    #    newest exception always named; summary rect inert, members linked.
+    # 3. Cap: 40 needs_human -> 18 named (+18 ask rows, cap-exempt)
+    #    + '+22 MORE NEED YOU' summary; newest exception always named,
+    #    then oldest waiting; summary href None, members in targets
+    #    (22 segments would be <20px, so no segment hotspots).
     fleet = [cell(lane="n%02d" % i, status="needs_human", ts=NOW - 100 + i,
                   url="https://example.com/%d" % i) for i in range(40)]
     m = manifest(fleet)
-    assert len(m["rows"]) == 19
-    named = [r["lane"] for r in m["rows"] if not r["summary"]]
-    assert "n39" in named and len(named) == 18
+    assert len(m["rows"]) == 37
+    named = [r["lane"] for r in m["rows"]
+             if not r["summary"] and not r["note_row"]]
+    assert named == ["n%02d" % i for i in range(17)] + ["n39"]
     summ = m["rows"][-1]
     assert summ["label"] == "+22 MORE NEED YOU" and summ["count"] == 22
     assert summ["href"] is None and len(summ["members"]) == 22
+    assert len(summ["targets"]) == 22
     assert all(mem["href"] for mem in summ["members"])
     assert sum(r["count"] for r in m["rows"]) == 40
     page = hs.render_html(m)
@@ -134,7 +186,7 @@ def main():
     # 4. Bounds/no-overlap across fleet sizes and mixes (deterministic).
     for n in (0, 1, 2, 17, 18, 19, 24, 60, 200):
         fleet = [cell(agent="ag%d" % (i % 7), lane="l%d" % i,
-                      status=hs.STATUSES[i % 5],
+                      status=hs.STATUSES[i % 6],  # incl. expired band
                       ts=NOW - (i * 37) % 5000,
                       url="https://example.com/%d" % i)
                  for i in range(n)]
@@ -181,11 +233,13 @@ def main():
                      "ts": NOW, "url": "javascript:alert(1)"})])
     assert errors == 2 and len(cells) == 2
     m = manifest(cells, errors)
-    assert [r["lane"] for r in m["rows"]] == ["row2", "ok"]
+    # error row is a failed lane, so it gets its "BAD ROW" ask row too
+    assert [r["lane"] for r in m["rows"]] == ["row2", "row2", "ok"]
+    assert m["rows"][1]["note_row"] and m["rows"][1]["label"] == "BAD ROW"
     # torn-only input: no-data row, errors=2 (torn + empty), like main.rs
     cells, errors = hs.parse_checkins(["garbage"])
     assert errors == 2 and cells[0]["lane"] == "no-data"
-    assert m["rows"][1]["href"] is None
+    assert m["rows"][2]["href"] is None
     assert m["rejected_links"][0]["field"] == "url"
     assert "allowlist" in m["rejected_links"][0]["reason"]
     cells, errors = hs.parse_checkins([])
@@ -194,7 +248,7 @@ def main():
     assert errors == 2 and cells[0]["lane"] == "no-data"
 
     # 7. URL/session allowlist.
-    ok = ["https://example.com/s/1?x=1&y=2", "http://localhost:8765/a",
+    ok = ["https://example.com/s/1?x=1&y=2",
           "HTTPS://Example.com/Path", "https://[::1]:8443/x",
           "session:abc-123_X.y~z", "session://abc123"]
     for u in ok:
@@ -210,6 +264,12 @@ def main():
            "https:example.com", "https:///path",
            "https://trusted.example@evil.example/",
            "https://example.com:99999/", "https://exa mple.com/",
+           # v2: https only (http downgradeable), mutate-looking GETs
+           "http://localhost:8765/a", "http://example.com/s/1",
+           "https://example.com/approve",
+           "https://example.com/session/1?action=delete",
+           "https://example.com/webhooks/fleet",
+           "https://example.com/merge/abcdef123456",
            "https:\\\\evil.example\\", "session:", "session:../etc",
            "session:a/b", "session:a?x=1", "vbscript:x", ""]
     for u in bad:
@@ -222,6 +282,12 @@ def main():
     href, _, _, rejected = hs.resolve_link(
         {"url": "https://example.com", "session": "bad/id"})
     assert href == "https://example.com" and rejected == []
+    # soft action shapes pass with a recorded warning, never silent
+    href, why = hs.validate_url("https://example.com/confirm")
+    assert href and why is None and hs.link_warning(href)
+    m = manifest([cell(url="https://example.com/confirm")])
+    assert m["link_warnings"] and m["rows"][0]["warning"]
+    assert "Link warnings" in hs.render_html(m)
     # url wins over session when both valid; both stay in the manifest
     m = manifest([cell(url="https://example.com/u", session="s1")])
     assert m["hotspots"][0]["href"] == "https://example.com/u"
@@ -314,25 +380,32 @@ def main():
              "--gif", os.path.join(td, "fleet.gif"), "--now", str(NOW)],
             capture_output=True, text=True)
         assert out.returncode == 0, out.stderr
-        assert "linked=2" in out.stdout
+        assert "linked=3" in out.stdout  # gate + its ask row + ossie
         with open(os.path.join(td, "fleet.hotspots.json")) as fh:
             doc = json.load(fh)
-        assert doc["schema"] == "fleet-gif/hotspots@1"
+        assert doc["schema"] == "fleet-gif/hotspots@2"
         assert doc["image"] == {"src": "fleet.gif", "width": 400,
                                 "height": doc["image"]["height"]}
         assert [h["href"] for h in doc["hotspots"]] == \
-            ["session:gate-1", "https://example.com/session/1"]
+            ["session:gate-1", "session:gate-1",
+             "https://example.com/session/1"]
+        assert doc["refresh_s"] == 60
+        assert doc["geometry"]["legend_h"] == 56
         for ext in ("html", "svg"):
             path = os.path.join(td, "fleet.hotspots." + ext)
             assert os.path.getsize(path) > 0
         with open(os.path.join(td, "fleet.hotspots.html")) as fh:
             page = fh.read()
         assert 'usemap="#fleet-map"' in page and "<area" in page
+        # v2: scalable SVG is the primary board, image-map fallback,
+        # companion auto-refreshes instead of posing as live
+        assert page.index("<svg") < page.index('usemap="#fleet-map"')
+        assert '<meta http-equiv="refresh" content="60">' in page
         out = subprocess.run(
             [sys.executable, os.path.join(ROOT, "hotspots.py"), jl,
              "--now", str(NOW), "--stdout", "json"],
             capture_output=True, text=True)
-        assert json.loads(out.stdout)["schema"] == "fleet-gif/hotspots@1"
+        assert json.loads(out.stdout)["schema"] == "fleet-gif/hotspots@2"
         out = subprocess.run(
             [sys.executable, os.path.join(ROOT, "hotspots.py"),
              "--qr", "session:gate-1", "--qr-format", "text"],

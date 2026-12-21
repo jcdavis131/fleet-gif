@@ -20,7 +20,7 @@ def validate(root, *extra):
     return o.returncode, json.loads(o.stdout)
 
 
-code, rep = validate(ROOT, "--version", "v0.5.0")
+code, rep = validate(ROOT, "--version", "v2.0.0")
 statuses = {(r["channel"], r["check"]): r["status"] for r in rep["results"]}
 assert rep["verdict"] in ("BLOCKED-OWNER", "READY"), rep["verdict"]
 assert not [r for r in rep["results"] if r["status"] == "DEFECT"], rep

@@ -25,7 +25,10 @@ human, micro = arts["human_gif"][0], arts["micro_gif"][0]
 assert human[:6] == b"GIF89a" and micro[:6] == b"GIF89a"
 hg, mg = bf.gif_geometry(human), bf.gif_geometry(micro)
 assert hg["width"] == 400 and hg["frames"] == 4, hg
-assert mg["width"] < hg["width"] and len(micro) < len(human)
+# Micro is narrower / fewer pixels; full-render byte order is measured,
+# not an invariant (delta frames can make the human GIF smaller:
+# 14,089 B human vs 15,194 B micro on this fleet at v2.0.0).
+assert mg["width"] < hg["width"] and mg["pixels"] < hg["pixels"]
 # byte-deterministic at fixed NOW (rerun = same artifact)
 with tempfile.TemporaryDirectory() as tmp:
     assert bf.render_gif(rows, False, tmp) == human

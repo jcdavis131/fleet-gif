@@ -17,7 +17,7 @@ the human study would show (study/gen_stimuli.py SCENARIOS):
     hue (fills alone are NOT luminance-distinct: needs vs done ~2 gray
     levels apart, so the glyph/frame pattern must carry it)
   * study-scenario sanity: every scenario renders human-first
-    (400px, display<=24 rows) with the header color its ground
+    (400px, display<=43 rows: 18 named + ask rows + summaries) with the header color its ground
     truth implies -- stimuli are what a human would be shown, so
     FLEET_MICRO must NOT leak into this render
 
@@ -68,7 +68,8 @@ try:
         gif, out = render(gen.rows_for(scen), name)
         gifs[name] = gif
         disp = int(out.split("display=")[1].split()[0])
-        assert disp <= 24, (name, disp)  # 18 named + summaries + done
+        assert disp <= 43, (name, disp)  # v2: 18 named + <=18 ask rows
+        # (needs/failed, cap-exempt) + <=6 band summaries + done
         im = Image.open(gif); im.seek(0)
         rgb = im.convert("RGB")
         hdr = Counter(rgb.crop((0, 0, im.size[0], 72)).getdata()) \
@@ -94,7 +95,7 @@ try:
             near = min((RED, AMBER, GREEN),
                        key=lambda c: sum((avg[i] - c[i]) ** 2 for i in range(3)))
             assert near == HEADER[name], (name, w, avg, near)
-    metrics.append("8 study scenarios: human 400px display<=24, header color = ground "
+    metrics.append("8 study scenarios: human 400px display<=43 (18 named + ask rows + summaries), header color = ground "
                     "truth, header pixel-stable across frames, header "
                     "classifies at 160/100/64px thumbnails")
 
@@ -129,9 +130,11 @@ try:
     # (mixed150 line 2 needs 406px -- widening is the honest move)
     assert 400 <= im.size[0] <= 440, im.size
     cells = []
-    for i in range(24):
+    # v2: ask rows push later bands past row 24 -- scan every display
+    # row (rows end above the 56px legend + 8px gap), not a fixed 24.
+    for i in range(43):
         y0 = 80 + i * 22
-        if y0 + 20 > im.size[1]:
+        if y0 + 20 > im.size[1] - 56 - 8:
             break
         crop = rgb.crop((8, y0, im.size[0] - 8, y0 + 20))
         fill = Counter(crop.getdata()).most_common(1)[0][0]

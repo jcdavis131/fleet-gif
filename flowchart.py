@@ -359,7 +359,9 @@ def _header_state(spec, counts):
     if not counts or unknown or stale or spec.get("_errors") \
             or counts.get("needs_human") or counts.get("failed"):
         return COLORS["header_alert"], "ALERT", stale
-    if counts.get("blocked"):
+    if counts.get("blocked") or counts.get("expired"):
+        # Expired is WARN, never OK (parity: triage/arch_fleet header
+        # tiers) -- an ended lane is not a healthy fleet.
         return COLORS["header_warn"], "WARN", stale
     return COLORS["header_ok"], "OK", stale
 

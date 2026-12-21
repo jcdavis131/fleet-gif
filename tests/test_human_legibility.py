@@ -153,7 +153,7 @@ try:
     # count lines; exact counts, stale named, clock in words' company).
     ocr(rgb, 12, 9, 3, "6 NEED YOU", RED)
     ocr(rgb, 12, 34, 2, "6 BLOCKED  3 WORKING", RED)  # fresh only; stale apart
-    ocr(rgb, 12, 52, 2, "57 DONE  1 STALE  15:57Z", RED)
+    ocr(rgb, 12, 52, 2, "57 DONE  1 STALE  DEC 17 15:57Z", RED)
 
     # Rows: urgency order by fill, status WORD + named lane per row.
     expect = (["needs"] * 12 + ["blocked"] * 6 + ["stale"]

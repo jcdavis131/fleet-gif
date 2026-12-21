@@ -97,6 +97,11 @@ fn glyph(c:char)->[u8;5]{
         '='=>[0,0b01110,0,0b01110,0],
         '('=>[0b00010,0b00100,0b00100,0b00100,0b00010],
         ')'=>[0b01000,0b00100,0b00100,0b00100,0b01000],
+        '<'=>[0b00010,0b00100,0b01000,0b00100,0b00010],
+        '>'=>[0b01000,0b00100,0b00010,0b00100,0b01000],
+        '$'=>[0b01110,0b10100,0b01110,0b00101,0b01110],
+        '%'=>[0b11001,0b11010,0b00100,0b01011,0b10011],
+        '\''=>[0b00100,0b00100,0b01000,0,0],
         _=>[0;5]
     }
 }
@@ -554,35 +559,132 @@ fn write_frame(gif:&mut Vec<u8>,x:usize,y:usize,w:usize,h:usize,px:&[u8],disposa
     sub_blocks(gif,&lzw(px));
 }
 
-// Duplicate JSON keys anywhere in the row (incl. \u-escaped spellings and
-// nested objects shadowing a top-level field) make field extraction
-// ambiguous -- first-wins could render green over a second "needs_human".
-// Such rows are error rows (red), never silently first-wins. Escaped
-// quotes inside string values are respected, so a note quoting JSON is fine.
-fn has_dup_keys(line:&str)->bool{
-    let mut keys:Vec<String>=Vec::new();
-    let mut chars=line.chars().peekable();
-    while let Some(ch)=chars.next(){
-        if ch!='"'{continue;}
-        let mut tok=String::new();
-        while let Some(c)=chars.next(){
+// Check-in rows are parsed as real JSON with one strict schema, shared
+// with hotspots.py parse_checkins -- never a substring field scrape,
+// which truncated a float ts, coerced a numeric note, accepted a BOM,
+// and let a nested object shadow a top-level field while the manifest
+// disagreed. Type drift is a bad row (red, errors>0) in BOTH: ts/seq
+// must be JSON integers (float/string ts, negative/float seq rejected),
+// agent/lane/status/note must be strings (numeric note rejected), a
+// BOM-prefixed row is rejected, and a key repeated anywhere in the row
+// (nested object, list of objects, \u-escaped spelling, shadowing a
+// top-level field) is rejected -- first-wins could render green over a
+// second "needs_human". A note merely quoting JSON is fine: it is a
+// string value, not keys. Nesting past 128 is a bad row, not a crash.
+#[derive(Clone)]
+enum Json{Str(String),Num(String),Bool,Null,Arr(Vec<Json>),
+    Obj(Vec<(String,Json)>)}
+struct JParser{chars:Vec<char>,i:usize}
+impl JParser{
+    fn ws(&mut self){while matches!(self.chars.get(self.i),
+        Some(' ')|Some('\t')|Some('\n')|Some('\r')){self.i+=1;}}
+    fn peek(&self)->Option<char>{self.chars.get(self.i).copied()}
+    fn eat(&mut self,c:char)->bool{self.ws();
+        if self.peek()==Some(c){self.i+=1;true}else{false}}
+    fn string(&mut self)->Option<String>{
+        if self.peek()!=Some('"'){return None;}
+        self.i+=1;
+        let mut out=String::new();
+        loop{let c=*self.chars.get(self.i)?;self.i+=1;
             match c{
-                '"'=>break,
-                '\\'=>match chars.next(){
-                    Some('u')=>{let h:String=chars.by_ref().take(4).collect();
-                        tok.push(char::from_u32(
-                            u32::from_str_radix(&h,16).unwrap_or(0xfffd))
-                            .unwrap_or('\u{fffd}'));}
-                    Some('n')=>tok.push('\n'),Some('t')=>tok.push('\t'),
-                    Some('r')=>tok.push('\r'),
-                    Some(o)=>tok.push(o),None=>{}},
-                c=>tok.push(c)}}
-        let mut peek=chars.clone();
-        while matches!(peek.peek(),Some(c) if c.is_whitespace()){peek.next();}
-        if peek.peek()==Some(&':'){
-            if keys.contains(&tok){return true;}
-            keys.push(tok);}}
-    false}
+                '"'=>return Some(out),
+                '\\'=>{let e=*self.chars.get(self.i)?;self.i+=1;
+                    match e{
+                        '"'=>out.push('"'),'\\'=>out.push('\\'),
+                        '/'=>out.push('/'),'b'=>out.push('\u{8}'),
+                        'f'=>out.push('\u{c}'),'n'=>out.push('\n'),
+                        'r'=>out.push('\r'),'t'=>out.push('\t'),
+                        'u'=>{let h=self.hex4()?;
+                            if (0xd800..0xdc00).contains(&h)
+                                &&self.chars.get(self.i)==Some(&'\\')
+                                &&self.chars.get(self.i+1)==Some(&'u'){
+                                self.i+=2;
+                                let lo=self.hex4()?;
+                                let cp=0x10000+((h-0xd800)<<10)
+                                    +(lo.wrapping_sub(0xdc00)&0x3ff);
+                                out.push(char::from_u32(cp)
+                                    .unwrap_or('\u{fffd}'));
+                            }else{out.push(char::from_u32(h)
+                                .unwrap_or('\u{fffd}'));}}
+                        _=>return None,}}
+                c if (c as u32)<0x20=>return None,
+                c=>out.push(c),}}}
+    fn hex4(&mut self)->Option<u32>{
+        let h:String=self.chars.get(self.i..self.i+4)?.iter().collect();
+        self.i+=4;
+        u32::from_str_radix(&h,16).ok()}
+    fn literal(&mut self,word:&str)->bool{
+        let w:Vec<char>=word.chars().collect();
+        if self.chars.get(self.i..self.i+w.len())==Some(&w[..]){
+            self.i+=w.len();true}else{false}}
+    fn number(&mut self)->Option<Json>{
+        let start=self.i;
+        if self.peek()==Some('-'){self.i+=1;}
+        match self.peek(){
+            Some('0')=>{self.i+=1;}
+            Some(c) if c.is_ascii_digit()=>{
+                while matches!(self.peek(),Some(c) if c.is_ascii_digit()){
+                    self.i+=1;}}
+            _=>return None,}
+        if self.peek()==Some('.'){self.i+=1;
+            if !matches!(self.peek(),Some(c) if c.is_ascii_digit()){
+                return None;}
+            while matches!(self.peek(),Some(c) if c.is_ascii_digit()){
+                self.i+=1;}}
+        if matches!(self.peek(),Some('e')|Some('E')){self.i+=1;
+            if matches!(self.peek(),Some('+')|Some('-')){self.i+=1;}
+            if !matches!(self.peek(),Some(c) if c.is_ascii_digit()){
+                return None;}
+            while matches!(self.peek(),Some(c) if c.is_ascii_digit()){
+                self.i+=1;}}
+        Some(Json::Num(self.chars[start..self.i].iter().collect()))}
+    fn value(&mut self,depth:usize)->Option<Json>{
+        if depth>128{return None;}
+        self.ws();
+        match self.peek()?{
+            '{'=>{self.i+=1;
+                let mut obj=Vec::new();
+                if self.eat('}'){return Some(Json::Obj(obj));}
+                loop{self.ws();
+                    let k=self.string()?;
+                    if !self.eat(':'){return None;}
+                    let v=self.value(depth+1)?;
+                    obj.push((k,v));
+                    if self.eat('}'){return Some(Json::Obj(obj));}
+                    if !self.eat(','){return None;}}}
+            '['=>{self.i+=1;
+                let mut arr=Vec::new();
+                if self.eat(']'){return Some(Json::Arr(arr));}
+                loop{arr.push(self.value(depth+1)?);
+                    if self.eat(']'){return Some(Json::Arr(arr));}
+                    if !self.eat(','){return None;}}}
+            '"'=>self.string().map(Json::Str),
+            't' if self.literal("true")=>Some(Json::Bool),
+            'f' if self.literal("false")=>Some(Json::Bool),
+            'n' if self.literal("null")=>Some(Json::Null),
+            '-'|'0'..='9'=>self.number(),
+            _=>None,}}}
+fn parse_json(line:&str)->Option<Json>{
+    let mut p=JParser{chars:line.chars().collect(),i:0};
+    let v=p.value(0)?;
+    p.ws();
+    if p.i==p.chars.len(){Some(v)}else{None}}
+fn json_dup_keys(v:&Json,seen:&mut Vec<String>)->bool{
+    match v{
+        Json::Obj(pairs)=>pairs.iter().any(|(k,val)|{
+            if seen.contains(k){true}
+            else{seen.push(k.clone());json_dup_keys(val,seen)}}),
+        Json::Arr(items)=>items.iter().any(|x|json_dup_keys(x,seen)),
+        _=>false,}}
+fn json_str<'a>(obj:&'a [(String,Json)],key:&str)->Option<&'a str>{
+    obj.iter().find(|(k,_)|k==key).and_then(|(_,v)|
+        if let Json::Str(s)=v{Some(s.as_str())}else{None})}
+fn json_int(obj:&[(String,Json)],key:&str)->Option<i64>{
+    // JSON integer only: a float/exponent token is type drift.
+    obj.iter().find(|(k,_)|k==key).and_then(|(_,v)|
+        if let Json::Num(tok)=v{
+            if tok.contains(['.','e','E']){None}else{tok.parse().ok()}
+        }else{None})}
 fn load_cells(in_path:&str)->Vec<Checkin>{load_cells_err(in_path).0}
 fn load_cells_err(in_path:&str)->(Vec<Checkin>,usize){
     let (text,mut errors)=match fs::read_to_string(in_path){
@@ -592,19 +694,45 @@ fn load_cells_err(in_path:&str)->(Vec<Checkin>,usize){
     for line in text.lines(){
         if line.trim().is_empty(){continue;}
         if line.len()>8192||!line.trim_end().ends_with('}'){errors+=1;continue;} // torn append quarantined as error row
-        let c=Checkin{agent:field(line,"agent"),lane:field(line,"lane"),
-            status:{let s=field(line,"status");if s=="needs-human"{"needs_human".into()}else{s}},note:field(line,"note"),
-            ts:field(line,"ts").parse().unwrap_or(0),
-            seq:field(line,"seq").parse().unwrap_or(0)};
-        let valid_id=|v:&str|!v.is_empty()&&v.len()<=128
-            &&v.chars().all(|ch|ch.is_ascii_alphanumeric()||"._/-".contains(ch));
-        if has_dup_keys(line)||!valid_id(&c.agent)||!valid_id(&c.lane)||c.ts<=0
-            ||!matches!(c.status.as_str(),"working"|"done"|"blocked"|"needs_human"|"failed"|"expired"){
+        // Strict schema (see Json above): a parse failure, a duplicate
+        // key anywhere, or a BOM carries no trustworthy ts (error row
+        // ages from ts=1, exactly like hotspots.py); a schema-invalid
+        // row ages from its ts only when that ts is a valid integer.
+        let (c,valid,err_ts,err_seq)=match parse_json(line){
+            Some(Json::Obj(obj)) if !json_dup_keys(
+                    &Json::Obj(obj.clone()),&mut Vec::new())=>{
+                let ts=json_int(&obj,"ts");
+                let seq=if obj.iter().any(|(k,_)|k=="seq"){
+                    json_int(&obj,"seq")}else{Some(0)};
+                let note_ok=obj.iter().find(|(k,_)|k=="note")
+                    .map(|(_,v)|matches!(v,Json::Str(_))).unwrap_or(true);
+                let c=Checkin{
+                    agent:json_str(&obj,"agent").unwrap_or("").into(),
+                    lane:json_str(&obj,"lane").unwrap_or("").into(),
+                    status:{let s=json_str(&obj,"status").unwrap_or("");
+                        if s=="needs-human"{"needs_human".into()}
+                        else{s.into()}},
+                    note:json_str(&obj,"note").unwrap_or("").into(),
+                    ts:ts.unwrap_or(0),seq:seq.unwrap_or(0)};
+                let valid_id=|v:&str|!v.is_empty()&&v.len()<=128
+                    &&v.chars().all(|ch|ch.is_ascii_alphanumeric()
+                        ||"._/-".contains(ch));
+                let valid=valid_id(&c.agent)&&valid_id(&c.lane)&&note_ok
+                    &&ts.map(|t|t>0).unwrap_or(false)
+                    &&seq.map(|q|q>=0).unwrap_or(false)
+                    &&matches!(c.status.as_str(),"working"|"done"|"blocked"
+                        |"needs_human"|"failed"|"expired");
+                (c,valid,ts.filter(|t|*t>0).unwrap_or(1),
+                 seq.filter(|q|*q>0).unwrap_or(0))}
+            _=>(Checkin{agent:String::new(),lane:String::new(),
+                    status:String::new(),note:String::new(),ts:0,seq:0},
+                false,1,0),};
+        if !valid{
             errors+=1;
             let key=format!("error/row{}",errors);
             if !latest.contains_key(&key){order.push(key.clone());}
             latest.insert(key,Checkin{agent:"error".into(),lane:format!("row{}",errors),
-                status:"failed".into(),note:"bad row".into(),ts:c.ts.max(1),seq:c.seq});
+                status:"failed".into(),note:"bad row".into(),ts:err_ts,seq:err_seq});
             continue;}
         // length-prefixed key: a/b + c != a + b/c (no manufactured merge)
         let key=format!("{}:{}/{}:{}",c.agent.len(),c.agent,c.lane.len(),c.lane);
@@ -704,9 +832,16 @@ fn append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)
 // NOT repeated per row (shape+color+band order+legend carry it) -- that
 // column cost 120px and truncated lane names (DOCKER-TAILS..). Freed
 // width shows the full lane + waiting age, and needs/failed rows get an
-// ask line from the note (the decision, not just who). Named rows cap 18,
-// exception-first; each band's remainder is one "+N MORE <WORD>" summary
-// row, so every lane is accounted for in exact counts. Done is one row.
+// ask line from the note (the decision, not just who); blocked rows get
+// one when the note names a TAP ask. A negated tap ("do not tap: merge")
+// shows the whole note, never the inverted ask. Header counts each lane
+// once (headline band not repeated) so they sum to the fleet, the stamp
+// carries the date ("DEC 17 15:57Z"), legend chips carry shape+word
+// (stale dotted-clock vs expired grey framed-X), and ages freeze at the
+// stamp bounded by the append compaction age threshold. Named rows cap
+// 18, exception-first; each band's remainder is one "+N MORE <WORD>"
+// summary row, so every lane is accounted for in exact counts. Done is
+// one row.
 fn micro_mode()->bool{std::env::var("FLEET_MICRO").map(|v|v=="1").unwrap_or(false)}
 const HUMAN_W:usize=400;
 const HUMAN_NAMED_CAP:usize=18;
@@ -721,7 +856,9 @@ impl Band{
         Band::Stale=>"STALE",Band::Expired=>"EXPIRED",Band::Working=>"WORKING",Band::Done=>"DONE"}}
     fn color(self)->u8{match self{ // palette: needs failed blocked stalled working done
         Band::Needs=>5,Band::Failed=>6,Band::Blocked=>4,
-        Band::Stale=>7,Band::Expired=>7,Band::Working=>2,Band::Done=>3}}
+        // Expired is muted grey (9), not stale yellow: ended is not
+        // "silent but working". Shape+word still carry it (framed X).
+        Band::Stale=>7,Band::Expired=>9,Band::Working=>2,Band::Done=>3}}
 }
 #[derive(Clone)]
 struct HRow{band:Band,label:String,count:usize,summary:bool,
@@ -738,15 +875,17 @@ fn age_label(now:i64,ts:i64)->String{
     let m=((now-ts).max(0))/60;
     if m<60{format!("{}M",m)}else if m<2880{format!("{}H",m/60)}
     else{format!("{}D",m/1440)}}
-fn ask_label(note:&str,width:usize)->String{
-    // The decision, in-frame: prefer the explicit TAP: ask, else the note.
-    let lower=note.to_ascii_lowercase();
-    let start=lower.find("tap:").map(|i|i+4)
-        .or_else(||lower.find(" tap ").map(|i|i+5)).unwrap_or(0);
+fn clean_label(text:&str,width:usize)->String{
+    // Keep the characters that change the meaning of an ask: < $ % ?
+    // (and > = ! ' ( )), never strip "<$5" down to a bare "5".
     let mut clean=String::new();
-    for ch in note[start..].chars(){
+    for ch in text.chars(){
+        // Curly/modifier apostrophes fold to ASCII ': "don’t" reads
+        // (and negates) exactly like "don't".
+        let ch=if matches!(ch,'\u{2018}'|'\u{2019}'|'\u{2bc}'|'`'|'\u{b4}'){
+            '\''}else{ch};
         let u=ch.to_ascii_uppercase();
-        let c=if u.is_ascii_alphanumeric()||" -/.:+>".contains(u){u}else{' '};
+        let c=if u.is_ascii_alphanumeric()||" -/.:+<>$%?!='()".contains(u){u}else{' '};
         if c!=' '||!clean.ends_with(' '){clean.push(c);}}
     let clean=clean.trim().to_string();
     if clean.is_empty(){return String::new();}
@@ -755,6 +894,56 @@ fn ask_label(note:&str,width:usize)->String{
     else{let cut:String=clean.chars().take(avail.saturating_sub(2)).collect();
         let cut=match cut.rfind(' '){Some(i) if i+6>=avail=>&cut[..i],_=>&cut};
         format!("{}..",cut.trim_end())}}
+fn tap_pos(lower:&str)->Option<usize>{
+    // A standalone "tap" word followed by ':' or space ("tap: approve",
+    // "please tap approve"); not "taps", not inside "untap:".
+    let b=lower.as_bytes();
+    // Byte compare, never &lower[i..i+3]: i can land inside a multibyte
+    // char (the curly apostrophe in "don’t tap: ...") and slicing
+    // there panics -- a negated ask must not crash the render.
+    (0..b.len().saturating_sub(2)).find(|&i|&b[i..i+3]==b"tap"
+        &&(i==0||!b[i-1].is_ascii_alphanumeric())
+        &&matches!(b.get(i+3),Some(b':')|Some(b' ')|Some(b'\t')))}
+fn ask_label(note:&str,width:usize,explicit_only:bool)->String{
+    // The decision, in-frame: prefer the explicit TAP ask, else the note.
+    // Negation guard: "do not tap: merge" must never extract to "MERGE"
+    // (that inverts the ask). A negated tap shows the whole note, so the
+    // "do not" stays in frame. Negation is looked for anywhere in the
+    // same clause (after the last ';' or '.') before "tap", however far
+    // back: "do not under any circumstances whatsoever at all tap:
+    // merge" must not invert just because "not" is >5 words away.
+    // "tests not green; tap: rerun" still extracts "RERUN".
+    // Blocked lanes pass explicit_only: their note is usually a reason,
+    // so only a named TAP ask earns a row (negated ones included).
+    // Curly and spaced contractions negate too: "don’t tap: merge" and
+    // "do n't tap: merge" never extract "MERGE".
+    let lower=note.to_ascii_lowercase();
+    let pos=match tap_pos(&lower){
+        Some(p)=>p,
+        None=>return if explicit_only{String::new()}
+            else{clean_label(note,width)}};
+    let clause:&str=&lower[lower[..pos].rfind([';','.','\n'])
+        .map(|i|i+1).unwrap_or(0)..pos];
+    let clause:String=clause.chars().map(|c|
+        if matches!(c,'\u{2018}'|'\u{2019}'|'\u{2bc}'|'`'|'\u{b4}'){
+            '\''}else{c}).collect();
+    let words:Vec<&str>=clause.split(|c:char|
+        !(c.is_ascii_alphanumeric()||c=='\'')).filter(|w|!w.is_empty()).collect();
+    let negated=words.iter().any(|w|matches!(*w,
+        "no"|"not"|"never"|"dont"|"don't"|"wont"|"won't"|"cant"|"can't"
+        |"cannot"|"shouldnt"|"shouldn't"|"mustnt"|"mustn't"|"n't"|"avoid"
+        |"stop"|"hold"|"refrain"|"without"))
+        // Spaced contraction: "don t tap: merge" negates like "don't".
+        ||words.windows(2).any(|w|w[1]=="t"&&matches!(w[0],
+            "don"|"won"|"can"|"shouldn"|"mustn"|"isn"|"aren"|"doesn"
+            |"didn"|"haven"|"hasn"|"wouldn"|"couldn"));
+    if negated{return clean_label(note,width);}
+    let mut start=pos+3;
+    while matches!(lower.as_bytes().get(start),Some(b':')|Some(b' ')|Some(b'\t')){
+        start+=1;}
+    if lower[start..].starts_with("to "){start+=3;} // "tap to approve"
+    let ask=clean_label(&note[start..],width);
+    if ask.is_empty(){clean_label(note,width)}else{ask}}
 fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
     let sorted=sorted_cells(cells,now);
     let mut bands:[Vec<Checkin>;7]=Default::default();
@@ -804,7 +993,9 @@ fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
         // priority signal; alphabetical buried it). Others: identity order.
         if b>2{vis.sort_by(|x,y|x.agent.cmp(&y.agent).then(x.lane.cmp(&y.lane)));}
         for c in vis{
-            let ask=if b<=1{ask_label(&c.note,width)}else{String::new()};
+            // Ask row: needs/failed always (the note is the decision);
+            // blocked too, but only a named TAP ask (explicit_only).
+            let ask=if b<=2{ask_label(&c.note,width,b==2)}else{String::new()};
             out.push(HRow{band:band_of[b],
                 label:lane_label(&c,width),count:1,summary:false,
                 members:vec![(c.agent.clone(),c.lane.clone())],
@@ -830,35 +1021,62 @@ fn human_rows(cells:&[Checkin],now:i64,width:usize)->Vec<HRow>{
             count:n,summary:true,members:d.members,age:String::new(),
             note_row:false,c:d.c});}
     out}
+fn stamp_label(now:i64)->String{
+    // Freshness stamp with the DATE, plain words: "DEC 17 15:57Z" (UTC).
+    // A time alone cannot tell a fresh board from yesterday's screenshot.
+    // Civil date from epoch days (Hinnant's algorithm), no dependencies.
+    let days=now.div_euclid(86400);
+    let secs=now.rem_euclid(86400);
+    let z=days+719468;
+    let doe=z.rem_euclid(146097); // day of era; year not shown
+    let yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+    let doy=doe-(365*yoe+yoe/4-yoe/100);
+    let mp=(5*doy+2)/153;
+    let d=doy-(153*mp+2)/5+1;
+    let m=if mp<10{mp+3}else{mp-9};
+    let mon=["JAN","FEB","MAR","APR","MAY","JUN",
+             "JUL","AUG","SEP","OCT","NOV","DEC"][(m-1) as usize];
+    format!("{} {} {:02}:{:02}Z",mon,d,secs/3600,secs%3600/60)}
 fn human_header_lines(cells:&[Checkin],now:i64,errors:usize)->(String,String,String){
+    // Every lane counted exactly ONCE across the three lines, so the
+    // header numbers sum to the fleet: the headline band is not repeated
+    // below (a "2 FAILED" headline used to reappear in line 2), WORKING
+    // is fresh only with STALE apart, and warnings carry no counts of
+    // their own (bad rows already count as FAILED lanes).
     let k=counts(cells,now);
+    let fresh=k.working-k.stale;
     let newest=cells.iter().map(|c|c.ts).max().unwrap_or(0);
-    let unknown=cells.iter().filter(|c|!matches!(c.status.as_str(),
-        "working"|"done"|"blocked"|"needs_human"|"failed"|"expired")).count();
+    let unknown=cells.iter().any(|c|!matches!(c.status.as_str(),
+        "working"|"done"|"blocked"|"needs_human"|"failed"|"expired"));
     let no_data=cells.is_empty()||(errors>0&&cells.iter().all(|c|
         c.agent=="error"&&c.lane=="no-data"));
-    let line1=if no_data{"NO DATA".into()}
-        else if k.needs>0{format!("{} NEED{} YOU",k.needs,if k.needs==1{"S"}else{""})}
-        else if k.failed>0{format!("{} FAILED",k.failed)}
-        else if k.blocked>0{format!("{} BLOCKED",k.blocked)}
-        else if k.stale>0{format!("{} STALE",k.stale)}
-        else if k.expired>0{format!("{} EXPIRED",k.expired)}
-        else if k.working>0{format!("{} WORKING",k.working)}
-        else if k.done>0{"ALL DONE".into()}
-        else{"NO DATA".into()};
+    let (line1,head)=if no_data{("NO DATA".into(),"")}
+        else if k.needs>0{(format!("{} NEED{} YOU",k.needs,
+            if k.needs==1{"S"}else{""}),"needs")}
+        else if k.failed>0{(format!("{} FAILED",k.failed),"failed")}
+        else if k.blocked>0{(format!("{} BLOCKED",k.blocked),"blocked")}
+        else if k.stale>0{(format!("{} STALE",k.stale),"stale")}
+        else if k.expired>0{(format!("{} EXPIRED",k.expired),"expired")}
+        else if fresh>0{(format!("{} WORKING",fresh),"working")}
+        // "ALL DONE" is suppressed when any row was bad (e.g. a torn
+        // append beside done lanes): the headline is the failure.
+        else if k.done>0&&errors>0{("BAD ROWS".into(),"bad")}
+        else if k.done>0{("ALL DONE".into(),"done")}
+        else{("NO DATA".into(),"")};
     let mut t2:Vec<String>=Vec::new();
-    if k.failed>0{t2.push(format!("{} FAILED",k.failed));}
-    t2.push(format!("{} BLOCKED",k.blocked));
-    t2.push(format!("{} WORKING",k.working-k.stale)); // fresh only; stale apart below
-    let mut t3:Vec<String>=vec![format!("{} DONE",k.done)];
-    if k.stale>0{t3.push(format!("{} STALE",k.stale));}
-    if k.expired>0{t3.push(format!("{} EXPIRED",k.expired));}
-    if errors>0{t3.push(format!("ERRORS {}",errors));}
-    if unknown>0{t3.push(format!("UNKNOWN {}",unknown));}
+    if k.failed>0&&head!="failed"{t2.push(format!("{} FAILED",k.failed));}
+    if head!="blocked"{t2.push(format!("{} BLOCKED",k.blocked));}
+    if head!="working"{t2.push(format!("{} WORKING",fresh));}
+    let mut t3:Vec<String>=Vec::new();
+    // "ALL DONE" carries no number, so the done count always lands here.
+    t3.push(format!("{} DONE",k.done));
+    if k.stale>0&&head!="stale"{t3.push(format!("{} STALE",k.stale));}
+    if k.expired>0&&head!="expired"{t3.push(format!("{} EXPIRED",k.expired));}
+    if errors>0&&head!="bad"{t3.push("BAD ROWS".into());} // headline says it
+    if unknown{t3.push("UNKNOWN STATUS".into());}
     if !no_data&&newest>now+300{t3.push("FUTURE DATA".into());}
     else if !no_data&&newest>0&&now-newest>3600{t3.push("DATA OLD".into());}
-    t3.push(format!("{:02}:{:02}Z",(now.div_euclid(3600)).rem_euclid(24),
-        (now.div_euclid(60)).rem_euclid(60)));
+    t3.push(stamp_label(now));
     (line1,t2.join("  "),t3.join("  "))}
 fn text_w(text:&str,scale:usize)->usize{
     let n=text.chars().count();
@@ -956,8 +1174,36 @@ fn human_row_pixels(l:&HLayout,row:&HRow,frame:usize,t:&Theme)->Vec<u8>{
         let ax=l.width-ROW_MARGIN-4-text_w(&row.age,2);
         draw_text(&mut px,l.width,&row.age,ax,5,2,ink);}
     px}
-fn human_legend_pixels(l:&HLayout)->Vec<u8>{
-    // Chip (actual theme color) + word, two scale-2 lines: color names
+// Mini shape inside a 14x12 legend chip: the same shape language as the
+// rows, so the legend teaches shape+word, never color alone. Stale
+// (dotted frame + clock) and expired (solid frame + X, grey) differ by
+// shape, word, and fill -- no two chips share a pattern.
+fn draw_legend_shape(px:&mut [u8],w:usize,band:Band,x:usize,y:usize,ink:u8){
+    match band{
+        Band::Needs=>{rect_border(px,w,x,y,14,12,ink);
+            rect_border(px,w,x+2,y+2,10,8,ink);
+            draw_glyph(px,w,'!',x+4,y+3,1,ink);}
+        Band::Failed=>{for i in 0..9{
+            fill_rect(px,w,x+2+i,y+1+i,2,2,ink);
+            fill_rect(px,w,x+10-i,y+1+i,2,2,ink);}}
+        Band::Blocked=>{fill_rect(px,w,x+3,y+2,3,8,ink);
+            fill_rect(px,w,x+8,y+2,3,8,ink);}
+        Band::Stale=>{for xx in x..x+14{if (xx+y)%2==0{
+                fill_rect(px,w,xx,y,1,1,ink);fill_rect(px,w,xx,y+11,1,1,ink);}}
+            for yy in y..y+12{if (x+yy)%2==0{
+                fill_rect(px,w,x,yy,1,1,ink);fill_rect(px,w,x+13,yy,1,1,ink);}}
+            fill_rect(px,w,x+6,y+3,2,4,ink);
+            fill_rect(px,w,x+6,y+6,4,2,ink);}
+        Band::Expired=>{rect_border(px,w,x,y,14,12,ink);
+            for i in 0..6{fill_rect(px,w,x+3+i,y+2+i,2,2,ink);
+                fill_rect(px,w,x+9-i,y+2+i,2,2,ink);}}
+        Band::Working=>{for i in 0..5{
+            fill_rect(px,w,x+3+i,y+1+i,2,10-2*i,ink);}}
+        Band::Done=>{for i in 0..5{fill_rect(px,w,x+2+i,y+6+i,2,2,ink);}
+            for i in 0..7{fill_rect(px,w,x+6+i,y+10-i,2,2,ink);}}
+    }}
+fn human_legend_pixels(l:&HLayout,t:&Theme)->Vec<u8>{
+    // Chip (actual theme color + row shape) + plain word: color names
     // would lie under light/colorblind themes, chips never do.
     let mut px=vec![0u8;l.width*LEGEND_H];
     fill_rect(&mut px,l.width,ROW_MARGIN,0,l.width-2*ROW_MARGIN,1,10);
@@ -969,9 +1215,20 @@ fn human_legend_pixels(l:&HLayout)->Vec<u8>{
         let mut x=12usize;
         for band in line.iter().copied(){
             fill_rect(&mut px,l.width,x,y,14,12,band.color());
-            rect_border(&mut px,l.width,x,y,14,12,10);
+            draw_legend_shape(&mut px,l.width,band,x,y,
+                text_on(band.color(),t));
+            // Framed shapes draw their own border (a solid outline would
+            // fill in the stale dotted frame); the rest get a chip edge.
+            if !matches!(band,Band::Needs|Band::Stale|Band::Expired){
+                rect_border(&mut px,l.width,x,y,14,12,10);}
             draw_text(&mut px,l.width,band.word(),x+18,y+1,2,1);
             x+=18+text_w(band.word(),2)+18;}}
+    // Age-freeze note, plain words: row ages are as of the header stamp
+    // (append repaints only the changed row; see the compaction age
+    // threshold in human_append_mode, which bounds the freeze).
+    let note=if l.header_h>0{"AGES AT STAMP"}else{"AGES AT RENDER"};
+    let nx=l.width.saturating_sub(12+text_w(note,2));
+    draw_text(&mut px,l.width,note,nx,6+2*16+1,2,1);
     px}
 fn blit(dst:&mut [u8],width:usize,src:&[u8],src_h:usize,y0:usize){
     if src_h==0{return;}
@@ -989,7 +1246,10 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
     gif.extend_from_slice(&[0x21,0xFF,11]); gif.extend_from_slice(b"NETSCAPE2.0");
     gif.extend_from_slice(&[3,1,0,0,0]);
     // No micro sigs here: a FLEET_MICRO=1 append on this file compacts.
-    for sig in [human_sig(&l),triage_sig(&cells,now,errors)]{
+    // fleet-asof bakes the full-render time: append compares against it
+    // so row ages never freeze past the compaction age threshold.
+    for sig in [human_sig(&l),triage_sig(&cells,now,errors),
+                format!("fleet-asof:{}",now)]{
         gif.extend_from_slice(&[0x21,0xFE,sig.len() as u8]);
         gif.extend_from_slice(sig.as_bytes()); gif.push(0);}
     // Frame 0 is the whole story (static thumbnail / animation off), held
@@ -1002,7 +1262,7 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
             blit(&mut px,l.width,&human_header_pixels(&l,&cells,now,errors,t),l.header_h,0);
             for (i,row) in l.rows.iter().enumerate(){
                 blit(&mut px,l.width,&human_row_pixels(&l,row,frame,t),ROW_H,l.rows_y[i]);}
-            blit(&mut px,l.width,&human_legend_pixels(&l),LEGEND_H,l.legend_y);
+            blit(&mut px,l.width,&human_legend_pixels(&l,t),LEGEND_H,l.legend_y);
             write_frame(&mut gif,0,0,l.width,l.height,&px,1,120);
         }else{
             let changed:Vec<usize>=l.rows.iter().enumerate()
@@ -1043,6 +1303,12 @@ fn human_full_render(in_path:&str,out_path:&str,now:i64,t:&Theme){
     if std::env::var("FLEET_VERBOSE").is_ok(){
         for r in l.rows.iter().filter(|r|!r.note_row){println!("{}/{} {} age={}s x{} {}",
             r.c.agent,r.c.lane,r.c.status,now-r.c.ts,r.count,r.c.note);}}}
+fn baked_asof(gif:&[u8])->Option<i64>{
+    let pat=b"fleet-asof:";
+    let i=gif.windows(pat.len()).position(|w|w==pat)?+pat.len();
+    let digits:String=gif[i..].iter().take_while(|b|
+        b.is_ascii_digit()||**b==b'-').map(|b|*b as char).collect();
+    digits.parse().ok()}
 fn human_append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&Theme)->bool{
     let (cells,errors)=load_cells_err(in_path);
     let l=human_layout(&cells,now,errors,t);
@@ -1065,6 +1331,18 @@ fn human_append_mode(in_path:&str,gif_path:&str,agent:&str,lane:&str,now:i64,t:&
     if !gif.windows(tsig.len()).any(|w|w==tsig.as_bytes()){
         eprintln!("append: triage changed, full render (compaction) so frame 0 stays current");
         return false;}
+    // Age freeze bound: append repaints only the changed row, so every
+    // other row's age freezes at the full render ("AGES AT STAMP" in the
+    // legend). Past the threshold (default 900s, the stale line) compact
+    // instead of stacking, so no age in frame 0 is more than that old.
+    // A GIF with no baked as-of (older render) compacts once.
+    let max_age:i64=std::env::var("FLEET_COMPACT_AGE_SECS").ok()
+        .and_then(|v|v.parse().ok()).unwrap_or(900);
+    match baked_asof(&gif){
+        Some(asof) if now>=asof&&now-asof<=max_age=>{}
+        _=>{eprintln!("append: ages frozen past {}s, full render (compaction)",
+                max_age);
+            return false;}}
     let max_bytes:usize=std::env::var("FLEET_COMPACT_BYTES").ok().and_then(|v|v.parse().ok()).unwrap_or(262144);
     let max_frames:usize=std::env::var("FLEET_COMPACT_FRAMES").ok().and_then(|v|v.parse().ok()).unwrap_or(128);
     let frames=gif.windows(2).filter(|w|*w==[0x21,0xF9]).count();

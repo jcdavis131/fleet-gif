@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 import os, sys
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+# Hermetic standalone: the repo ships no micro-lanes.json (it is the
+# user's local, gitignored registry and load_reg fails closed without
+# one), so default to the synthetic example registry exactly as
+# tests/run_all.sh does. An explicit FLEET_LANES still wins.
+os.environ.setdefault("FLEET_LANES",
+                      os.path.join(ROOT, "examples", "micro-lanes.json"))
 import micro
 for lvl, st, lane in [(0, "working", "agreement"), (0, "done", "spec"),
                       (1, "blocked", "fanout"), (0, "failed", "predict"),

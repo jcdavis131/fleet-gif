@@ -1,0 +1,19 @@
+Synthetic fleet demo, 36 lanes, human-first (400x472).
+Header: 2 NEED YOU / 1 FAILED  2 BLOCKED  6 WORKING / 25 DONE  DEC 17 16:05Z.
+Rows in reading order (exceptions oldest-waiting first, ask/note row under each needs-you/failed lane):
+- NEEDS YOU SYNTHETIC/SIGN-IN (needs_human, age 3M): synthetic example sign-in needed
+- ask: synthetic example sign-in needed
+- NEEDS YOU SYNTHETIC/LICENSE (needs_human, age 2M): synthetic example license decision needed
+- ask: synthetic example license decision needed
+- FAILED SYNTHETIC/PREDICT (failed, age 4M): synthetic example greedy dead end
+- ask: synthetic example greedy dead end
+- BLOCKED SYNTHETIC/GPU-QUEUE (blocked, age 6M): synthetic example waiting on gpu
+- BLOCKED SYNTHETIC/FANOUT (blocked, age 5M): synthetic example paths truncated
+- WORKING SYNTHETIC/CURATE (working, age 1M): synthetic example in progress
+- WORKING SYNTHETIC/ENRICH (working, age 3M): synthetic example in progress
+- WORKING SYNTHETIC/EVAL (working, age 2M): synthetic example in progress
+- WORKING SYNTHETIC/PANEL (working, age 3M): synthetic example in progress
+- WORKING SYNTHETIC/RENDER (working, age 2M): synthetic example in progress
+- WORKING SYNTHETIC/STUDENT (working, age 1M): synthetic example in progress
+- DONE 25 LANES
+Legend footer repeats shape + plain word per band (needs you, failed, blocked, stale, expired, working, done); ages freeze at the DEC 17 16:05Z stamp.

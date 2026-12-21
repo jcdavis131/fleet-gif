@@ -10,10 +10,38 @@ North star: a first frame that triages in ~3 seconds with no legend —
 *who needs me, what's broken, what's moving, what's done* — at
 thumbnail size, animation off, color vision varying.
 
-## What the v0.5.0 hero changed, and why
+## What the v2.0.0 hero changed, and why
 
-Human-first is now the default render, and the hero is that render
-at native size: `assets/demo.gif` is 400×398, 36,403 B, hero theme,
+The hero is the current renderer's output at native size:
+`assets/demo.gif` is 400×472, 16,837 B, 4 frames, hero theme,
+synthetic 36-lane fleet at fixed timestamp 1797523500, regenerated
+from `main.rs` (`./fleet-gif --theme examples/themes/hero.json
+assets/demo-checkins.jsonl assets/demo.gif 1797523500`) with alt
+sidecars (`assets/demo.gif.alt.txt` / `.alt.json`). Header counts
+each lane once ("2 NEED YOU" / "1 FAILED  2 BLOCKED  6 WORKING" /
+"25 DONE  DEC 17 16:05Z" — dated stamp, `WORKING` fresh-only),
+exceptions sort oldest-waiting first, and each needs-you/failed lane
+gets an ask row under it (the decision, not just who; blocked only
+for a named `TAP:` ask, negation-guarded). The status word is no
+longer repeated per row — shape + fill + band order carry it, the
+freed width shows the full lane name + waiting age, and the 56px
+legend footer repeats shape + plain word per band (stale dotted
+clock vs expired grey framed X differ by shape, word, and fill).
+Ages freeze at the stamp ("AGES AT STAMP" in the legend), bounded
+by the append compaction threshold. Proxy: `tests/test_v2_visual.py`
++ `tests/test_human_legibility.py` OCR header/ask/legend words from
+frame-0 pixels. Human claim still **NOT YET RUN**.
+
+Honest cost: ask rows make the board taller (472px vs the v0.5.0
+hero's 398px) and raise the exception fill share (below) — the ask
+is bought with vertical space. The theme gallery GIFs
+(`examples/themes/*.gif`) still show the pre-v2 geometry until
+regenerated with the same recipe; the hero is the current artifact.
+
+## What the v0.5.0 hero changed, and why (superseded geometry)
+
+Human-first became the default render, and the hero was that render
+at native size: `assets/demo.gif` was 400×398, 36,403 B, hero theme,
 synthetic 36-lane fleet. Header in plain words ("2 NEED YOU" /
 "1 FAILED  2 BLOCKED  6 WORKING" / "25 DONE  16:05Z"), one named
 row per exception/working lane (shape + status word +
@@ -76,32 +104,35 @@ row 3:  W  W  W  D25   ← 25 done lanes, one collapsed cell
    red/magenta/orange when scanning. Area shares are unchanged by
    design; no layout claim is made for it.
 
-Shape language remains a color-independent channel, now paired
-with the status word on every row: needs-human double frame + `!`,
-blocked pause bars, failed X, stale dotted frame + clock, working
-play triangle, done check — distinct in every theme.
+Shape language remains a color-independent channel, paired with
+the plain word in the legend (v2: not repeated per row): needs-human
+double frame + `!`, blocked pause bars, failed X, stale dotted
+frame + clock, expired grey solid frame + X, working play triangle,
+done check — distinct in every theme.
 
-## Proxy results (machine-measured, 2026-12-20, this repo's renderer)
+## Proxy results (machine-measured, this repo's renderer)
 
 First-frame counts match the synthetic data exactly: data
 `needs_human 2, failed 1, blocked 2, working 6, done 25` = plain-word
 header = GIF comments `fleet-human:…` +
-`fleet-triage:!2F1B2W6D25S0E0R1A1` (machine signature) in
-`assets/demo.gif` and all 8 gallery GIFs (400×398, 4 frames).
-All GIFs decode under PIL (every frame loaded); flowchart counts
-match `examples/flowchart.spec.json`.
+`fleet-triage:!2F1B2W6D25S0X0E0R1A1` + `fleet-asof:1797523500`
+(machine signature) in `assets/demo.gif` (400×472, 16,837 B,
+4 frames, 15 display rows: 11 named + 3 ask + 1 done summary).
+The GIF decodes under PIL (every frame loaded); flowchart counts
+match `examples/flowchart.spec.json`. Gallery GIFs are pre-v2
+geometry (400×398) until regenerated — see above.
 
-| proxy | v0.2 hero | v0.3 hero (micro) | v0.5.0 hero (human) |
-|---|---|---|---|
-| lanes / display | 8 / 8 cells | 36 / 12 cells (done ×25) | 36 / 12 rows (done ×25) |
-| natural size in README | 170×68, 5,692 B | 606×318 (202×106 native), 21,430 B | 400×398 native, 36,403 B |
-| header type at natural size | 10 px glyphs | 30 px glyphs (3× upscale) | headline glyphs 15 px, count lines 10 px, plain words |
-| exception fill, % of row/cell region¹ | 22.9% | 27.8% | 27.0% |
-| done fill, % of row/cell region¹ | 16.6% (D2) | 5.6% (D25) | 6.0% (DONE 25 LANES) |
-| working fill, % of row/cell region¹ | 25.1% | 36.4%, at lower saturation | 33.0%, at lower saturation |
-| ink-on-working / ink-on-done contrast | 3.0 / 5.5 | 4.8 / 7.2 | 4.8 / 7.2 (hero palette unchanged) |
+| proxy | v0.2 hero | v0.3 hero (micro) | v0.5.0 hero (human) | v2.0.0 hero (ask rows) |
+|---|---|---|---|---|
+| lanes / display | 8 / 8 cells | 36 / 12 cells (done ×25) | 36 / 12 rows (done ×25) | 36 / 15 rows (11 named + 3 ask + 1 done summary ×25) |
+| natural size in README | 170×68, 5,692 B | 606×318 (202×106 native), 21,430 B | 400×398 native, 36,403 B | 400×472 native, 16,837 B |
+| header type at natural size | 10 px glyphs | 30 px glyphs (3× upscale) | headline glyphs 15 px, count lines 10 px, plain words | same, dated stamp |
+| exception fill, % of row/cell region¹ | 22.9% | 27.8% | 27.0% | 35.8% (ask rows included) |
+| done fill, % of row/cell region¹ | 16.6% (D2) | 5.6% (D25) | 6.0% (DONE 25 LANES) | 4.8% (DONE 25 LANES) |
+| working fill, % of row/cell region¹ | 25.1% | 36.4%, at lower saturation | 33.0%, at lower saturation | 27.5%, at lower saturation |
+| ink-on-working / ink-on-done contrast | 3.0 / 5.5 | 4.8 / 7.2 | 4.8 / 7.2 (hero palette unchanged) | 4.8 / 7.2 (hero palette unchanged) |
 
-¹ Frame 0, header excluded, exact fill-color pixel share (human: rows region y80–342).
+¹ Frame 0, header excluded, exact fill-color pixel share (v0.5.0 human: rows region y80–342; v2.0.0: y80–408).
 Exception share rises modestly; the large move is done collapsing
 from a sixth of the picture to a twentieth while representing 12×
 more lanes.

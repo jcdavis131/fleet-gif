@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fleet-gif decision engine v1 (docs/DECISIONS.md). Pure stdlib.
+"""fleet-gif decision engine v2.0.0 (docs/DECISIONS.md). Pure stdlib.
 
 Decisions, not status: ranked human queue with cost-of-delay explain,
 critical-path DAG, predictive-stall HEURISTIC, budget burn, exception-only
@@ -46,10 +46,58 @@ self-reported, so rank inputs are capped to [0, 1], cost-of-delay is
 capped at COD_CAP_PER_HOUR and labelled self-reported, and a proposal
 without checkable evidence or a near-term expiry is demoted below
 every evidenced, expiring proposal (still visible, never hidden).
-Duplicate proposals (same question/scope/options under new ids) are
-deduped to one queue slot; copies never boost the score.
+Claimed urgency/age cannot bury an overdue/old item either: an
+explicit deadline in the past forces urgency 1 and actual age floors
+claimed age. Duplicate proposals (same question/scope/options under
+new ids) are deduped to one queue slot; copies never boost the score
+with claimed rank/cost, but duplicate lanes, the earliest expiry, and
+deadline-derived urgency are surfaced on the representative so an
+urgent copy is never hidden by a calm one.
+
+Coverage (v2): a needs_human check-in is covered only by a pending,
+unexpired proposal for the same question that actually surfaces (or
+was snoozed by a human). An expired/decided proposal, or a pending
+proposal about a different question, never hides a live ask -- short
+or symbol asks ("?", "n", "<$5?") included: there is no content-free
+ask a different question can cover. Question normalisation preserves
+< > $ % (and =) as tokens, so "<$5" and ">$5", "$5" and "5%", never
+normalise to the same question (coverage and dedupe alike).
+Synthesized check-in cards are actionable honestly: the card command
+first records the proposal (propose --from-checkin, question-hash
+checked) and only then acts on the recorded id.
+
+Auto-unblock v2: params are verified, not just declared, on the
+queue/executor path -- no external or mutating GET (camelCase and
+concatenated verbs and synonyms count: deleteUser, approveAll,
+purge/reset/shutdown/transfer are mutations, not reads),
+delete-own-temp only an own regular file under a temp dir (no
+symlinks), clear-stale-lock only an own regular lock file whose
+stat age meets stale_seconds. "Own" is enforced, not declared: the
+path must carry the actor/lane slug as path tokens or a matching
+owner file ("<path>.owner" or "<dir>/.fleet-owner" naming the
+owner); an owner string that merely matches the actor proves
+nothing. Expiry capped at 7d, and attempts capped globally per
+canonical action fingerprint -- action + canonical target only,
+actor/agent/lane and non-target params ignored, localhost aliases
+(localhost/127.0.0.1/::1, default port, trailing slash, query order,
+percent-encoding) canonicalised -- so new ids, renamed actors, or
+alias spellings do not reset the cap. Receipt re-validation stays
+structural (the temp file/lock may be gone or recreated after
+execution; the slug in the path string and a surviving owner file
+still re-check) plus the global attempt count.
+An executed/verified row after auto_unblocked counts only from the
+executor actor bound to the live receipt, so a forged executed row
+cannot block undo. Ack/claim/snooze are hash-bound human events
+(actor "human" or "human:<surface>"; no policy actor may snooze);
+snooze defers (capped 7d), claim/ack never hide, MTTA is measured
+from proposal to first ack. An expired row counts only from a human
+or the allowlisted policy:expiry actor at/after expires_ts -- any
+other policy:* actor, or expiry before the deadline, is ignored and
+the gate stays in the queue.
 """
-import argparse, hashlib, json, math, os, re, sys, time
+import argparse, hashlib, ipaddress, json, math, os, re, stat, sys
+import tempfile, time, unicodedata
+import urllib.parse
 try:
     import fcntl
 except ImportError:  # Windows: msvcrt byte lock, flock shape (see command.py)
@@ -83,11 +131,15 @@ GENESIS = "0" * 64
 PENDING_EVENTS = ("proposed",)
 TERMINAL_EVENTS = ("decided", "executed", "verified", "expired",
                    "rejected", "superseded", "auto_unblocked")
-KNOWN_EVENTS = PENDING_EVENTS + TERMINAL_EVENTS
+# Non-terminal human handling events: ack/claim never hide an item,
+# snooze defers it (capped). Phase stays "proposed" through all three.
+HANDLING_EVENTS = ("acknowledged", "ack", "claimed", "snoozed")
+KNOWN_EVENTS = PENDING_EVENTS + TERMINAL_EVENTS + HANDLING_EVENTS
 # Events only the validated paths in this module may mint (act,
-# auto_unblock --apply, undo). Public append_row refuses them, so a lane
-# holding the proposal-append API cannot mint its own receipt/decision.
-PRIVILEGED_EVENTS = TERMINAL_EVENTS
+# auto_unblock --apply, undo, ack/claim/snooze). Public append_row
+# refuses them, so a lane holding the proposal-append API cannot mint
+# its own receipt/decision, ack itself, or snooze its own gate away.
+PRIVILEGED_EVENTS = TERMINAL_EVENTS + HANDLING_EVENTS
 EXECUTOR_VIA = "decision.py auto-unblock --apply"
 _EXECUTOR = object()  # in-process sentinel; see trusted-host limit above
 # Safe auto-unblock allowlist (DECISIONS.md): name -> undo instruction.
@@ -108,9 +160,15 @@ GATE_WORDS = ("merge", "deploy", "release", "publish", "send", "share",
               "license", "prod", "production", "export", "push",
               "upload", "email", "message", "buy", "purchase", "charge",
               "grant", "secret", "token", "delete user")
+# e-final stems drop the e before -ing/-ed (merging, charging);
+# scanned over camel-split tokens, so mergePR / sendEmail /
+# deleteUser hit exactly like their spaced spellings.
 _GATE_RE = re.compile(
-    r"\b(?:" + "|".join(re.escape(w) for w in GATE_WORDS) +
-    r")(?:s|es|ed|ing)?\b")
+    r"\b(?:" + "|".join(
+        (re.escape(w[:-1]) + r"(?:e|es|ed|ing|s)?")
+        if w.endswith("e") and " " not in w
+        else re.escape(w) + r"(?:s|es|ed|ing)?"
+        for w in GATE_WORDS) + r")\b")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # Anti-gaming caps for self-reported ranking claims (panel K4). The
@@ -122,6 +180,89 @@ SCORE_CAP = 125.0  # 100 rank + 25 cost-of-delay bonus, hard ceiling
 DEMOTION_FACTOR = 0.25
 MAX_EXPIRY_HORIZON_SECONDS = 30 * 86400  # farther out = no real expiry
 MAX_WAIT_HOURS = 8760.0  # what-if horizon cap (1 year)
+AUTO_MAX_EXPIRY_SECONDS = 7 * 86400  # no standing auto authorisation
+MAX_SNOOZE_SECONDS = 7 * 86400
+MAX_CLAIM_SECONDS = 7 * 86400
+# A GET/HEAD that mutates is not a read, whatever the method claims.
+# Synonyms count (purge/reset/shutdown/transfer mutate just as surely
+# as delete), and so do camelCase / concatenated spellings
+# (deleteUser, approveAll, deleteuser): tokenisation splits camel
+# humps and strong verbs are also matched as a token prefix/suffix.
+_MUTATING_WORDS = ("delete", "remove", "destroy", "update", "create",
+                   "insert", "modify", "mutate", "write", "set",
+                   "toggle", "enable", "disable", "approve", "reject",
+                   "restart", "requeue", "clear", "cancel", "execute",
+                   "trigger", "start", "stop", "kill", "revoke",
+                   "grant", "pay", "charge", "buy", "purchase", "send",
+                   "share", "merge", "deploy", "publish", "release",
+                   "upload", "push", "export", "purge", "reset",
+                   "shutdown", "shut", "transfer", "wipe", "erase",
+                   "drop", "truncate", "flush", "reboot", "poweroff",
+                   "withdraw", "logout", "signout", "terminate", "abort",
+                   "halt", "rename", "move", "expunge", "nuke",
+                   "refund", "void", "drain", "unlock", "ban",
+                   "suspend")
+# Verb forms: e-final verbs drop the e before -ing/-ed (deleting,
+# purging); transfer/ban double the final letter (transferred,
+# banned/banning).
+_MUTATING_RE = re.compile(
+    r"^(?:" + "|".join(
+        (w[:-1] + r"(?:e|es|ed|ing|s)?") if w.endswith("e")
+        else (w + r"(?:s|es|ed|ing|red|ring|ped|ping|ted|ting"
+                  r"|ned|ning)?")
+        for w in _MUTATING_WORDS) + r")$")
+# Strong verbs matched inside a concatenated token (deleteuser,
+# userdelete, approveall). Ambiguous short verbs (set, start, clear,
+# send, ban, drain, void...) are excluded: "settings"/"startup"/
+# "banner"/"drainage" are reads until a camel hump or separator
+# proves the verb (banUser / ban-user still hit via _MUTATING_WORDS).
+_STRONG_MUTATING = ("delete", "approve", "purge", "reset", "shutdown",
+                    "transfer", "destroy", "remove", "revoke", "cancel",
+                    "execute", "trigger", "restart", "requeue", "deploy",
+                    "publish", "merge", "upload", "export", "grant",
+                    "purchase", "disable", "enable", "reject", "wipe",
+                    "erase", "truncate", "reboot", "withdraw", "terminate",
+                    "rename", "create", "refund", "unlock", "suspend",
+                    "update", "insert", "modify", "release", "charge")
+# Actor policy allowlists. Human = "human" or "human:<surface>"
+# (a plain surface slug; "human:" and "human:lane/x" are not human).
+# No policy actor may ack/claim/snooze. The only policy actor that
+# may record expiry is policy:expiry, and only at/after expires_ts;
+# auto-unblock policy actors are exactly policy:<allowlisted action>.
+_HUMAN_ACTOR_RE = re.compile(
+    r"^human(?::[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
+EXPIRY_POLICY_ACTORS = frozenset({"policy:expiry"})
+POLICY_ACTORS = frozenset(
+    {f"policy:{a}" for a in AUTO_ALLOWLIST} | EXPIRY_POLICY_ACTORS)
+
+
+def _word_tokens(text):
+    """Word tokens with camelCase humps split (deleteUser ->
+    [delete, user], approveALL -> [approve, all], URLFetch ->
+    [url, fetch]) and every non-alphanumeric a separator. Used for
+    mutating-verb and gate-word scans so spelling cannot hide a verb."""
+    if not isinstance(text, str):
+        return []
+    split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    split = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", split)
+    return re.findall(r"[a-z0-9]+", split.casefold())
+
+
+def _mutating_hits(text):
+    """Mutating verbs named in text, however spelled: separated,
+    camelCase, inflected (deleting/purging/transferred), or a strong
+    verb concatenated into a longer token (deleteuser/approveall)."""
+    hits = set()
+    for tok in _word_tokens(text):
+        if _MUTATING_RE.match(tok):
+            hits.add(tok)
+            continue
+        for verb in _STRONG_MUTATING:
+            if tok.startswith(verb) and len(tok) > len(verb) \
+                    or tok.endswith(verb) and len(tok) > len(verb) + 1:
+                hits.add(verb)
+                break
+    return sorted(hits)
 
 
 class DecisionError(Exception):
@@ -353,9 +494,22 @@ def _transact(path, builder, privileged=False):
                 if anchor is not None:
                     v = verify_chain(rows, anchor=anchor)
                     if not v["ok"]:
-                        raise DecisionError(
-                            f"refusing to append: {v['reason']}; review "
-                            f"the log, then audit --write-anchor", 4)
+                        # Extension past an intact anchored prefix is
+                        # appendable: the builder already re-validated
+                        # state semantically over those rows (a forged
+                        # executed row is invalid there and must not
+                        # block a human undo), and this append +
+                        # re-anchor binds the extension into the chain.
+                        # Truncation/rewrite of the anchored prefix
+                        # still refuses -- that is the rewrite case.
+                        prefix_ok = len(rows) > anchor["rows"] and \
+                            verify_chain(rows[:anchor["rows"]],
+                                         anchor=anchor)["ok"]
+                        if not prefix_ok:
+                            raise DecisionError(
+                                f"refusing to append: {v['reason']}; "
+                                f"review the log, then audit "
+                                f"--write-anchor", 4)
                 with open(path, "a", encoding="utf-8") as fh:
                     for srow in stored:
                         fh.write(canonical(srow) + "\n")
@@ -404,6 +558,16 @@ def verify_chain(rows, anchor=None, expected_head=None, expected_rows=None):
     for i, r in enumerate(rows):
         if "hash" not in r and "prev_hash" not in r:
             if started:
+                # An unhashed row bound by its hashed successor's
+                # prev_hash is tamper-evident (editing it breaks the
+                # successor): e.g. a forged row a human append has
+                # since anchored over. An unbound unhashed row fails.
+                nxt = rows[i + 1] if i + 1 < len(rows) else None
+                if nxt is not None \
+                        and nxt.get("prev_hash") == row_hash(r) \
+                        and nxt.get("hash") == row_hash(nxt):
+                    checked += 1
+                    continue
                 return {**base, "ok": False, "checked": checked,
                         "unverified_legacy": unverified, "bad_line": i + 1,
                         "anchored": False, "anchor_status": "unchecked",
@@ -546,6 +710,44 @@ def _evidence_list(p):
     return out
 
 
+# Bare check-type references ("test", "ci") name a check a human can
+# re-run; prose claims ("trust me, looks good") name nothing checkable.
+_CHECK_TOKENS = {"test", "tests", "ci", "check", "checks", "lint",
+                 "build", "log", "logs", "audit", "receipt",
+                 "screenshot", "trace", "report"}
+_VAGUE_EVIDENCE = {"ok", "done", "verified", "good", "fine", "yes",
+                   "trust me", "looks good", "all good", "should work",
+                   "works", "passed", "success", "complete"}
+
+
+def evidence_checkable(entry):
+    """True iff an evidence entry is a checkable reference, not prose:
+    a URL, scheme:reference, path, hash, numbered id (pr-12, run_42),
+    or a bare check-type token. Vague assurances are not evidence."""
+    if not isinstance(entry, str):
+        return False
+    e = entry.strip()
+    low = e.casefold()
+    if not e or low in _VAGUE_EVIDENCE:
+        return False
+    if re.match(r"https?://[^\s/]+(?:/\S*)?$", e):
+        return True
+    if re.match(r"^[A-Za-z][A-Za-z0-9_-]*:\S{2,}$", e):
+        return True  # scheme:reference, e.g. checkin:w/ask, ci:run-42
+    if "/" in e and " " not in e:
+        return True  # path-like reference
+    if re.fullmatch(r"[0-9a-f]{8,64}", low):
+        return True  # hash / short hash
+    if " " not in e and re.search(r"\d", e) \
+            and re.search(r"[-_#]", e):
+        return True  # numbered id, e.g. pr-12, test_42
+    return low in _CHECK_TOKENS
+
+
+def _checkable_evidence(p):
+    return [e for e in _evidence_list(p) if evidence_checkable(e)]
+
+
 def _demotion_reasons(p, now):
     """Why a proposal ranks below evidenced, expiring proposals.
     Empty list = full ranking tier. Demotion never hides the item:
@@ -553,6 +755,9 @@ def _demotion_reasons(p, now):
     reasons = []
     if not _evidence_list(p):
         reasons.append("missing evidence")
+    elif not _checkable_evidence(p):
+        reasons.append("evidence not checkable (prose/vague claim, "
+                       "no reference a human can re-check)")
     expires = _num(p, "expires_ts")
     if expires is None:
         reasons.append("missing expires_ts")
@@ -573,6 +778,149 @@ def _ts(row, default=0):
 
 def lane_key(row):
     return f"{row.get('agent', '?')}/{row.get('lane', '?')}"
+
+
+def _canonical_query(query):
+    """Sorted (key, value) pairs: order and +-vs-%20 spelling of the
+    same query are the same target."""
+    return sorted(urllib.parse.parse_qsl(
+        query or "", keep_blank_values=True))
+
+
+def _canonical_url_path(path):
+    """Dot segments resolved, duplicate/trailing slashes folded;
+    case preserved (paths are case-sensitive)."""
+    segs = []
+    for seg in (path or "").split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if segs:
+                segs.pop()
+            continue
+        segs.append(seg)
+    return "/" + "/".join(segs)
+
+
+def _canonical_host(host):
+    """Localhost aliases are one target: localhost, *.localhost,
+    any loopback IP (127.0.0.1, ::1, 127.0.0.2...), 0.0.0.0."""
+    host = (host or "").casefold().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost") \
+            or host == "0.0.0.0":
+        return "localhost"
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return "localhost"
+    except ValueError:
+        pass
+    return host
+
+
+def _canonical_target(target):
+    """Canonical read target for the attempt-cap fingerprint:
+    scheme/host case, localhost alias, default port, userinfo,
+    fragment, trailing slash, dot segments, query order, and
+    percent-encoding spellings of the same target canonicalise to
+    one string. Different host/path/query stay different."""
+    if not isinstance(target, str):
+        return target
+    decoded = target.strip()
+    for _ in range(3):
+        un = urllib.parse.unquote(decoded)
+        if un == decoded:
+            break
+        decoded = un
+    decoded = decoded.split("#", 1)[0]
+    if "://" in decoded:
+        parts = urllib.parse.urlsplit(decoded)
+        scheme = parts.scheme.casefold()
+        host = _canonical_host(parts.hostname)
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        if (scheme, port) in (("http", 80), ("https", 443)):
+            port = None
+        authority = host + (f":{port}" if port else "")
+        return (f"{scheme}://{authority}"
+                f"{_canonical_url_path(parts.path)}"
+                f"?{_canonical_query(parts.query)!r}")
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):(.*)$", decoded, re.S)
+    if m and not re.match(r"^\d", m.group(2)):
+        scheme, rest = m.group(1).casefold(), m.group(2)
+        if rest.startswith("//"):
+            parts = urllib.parse.urlsplit(f"{scheme}:{rest}")
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            authority = _canonical_host(parts.hostname) \
+                + (f":{port}" if port else "")
+            return (f"{scheme}://{authority}"
+                    f"{_canonical_url_path(parts.path)}"
+                    f"?{_canonical_query(parts.query)!r}")
+        path, _, query = rest.partition("?")
+        return (f"{scheme}:{_canonical_url_path(path)}"
+                f"?{_canonical_query(query)!r}")
+    path, _, query = decoded.partition("?")
+    return (f"{_canonical_url_path(path)}"
+            f"?{_canonical_query(query)!r}")
+
+
+def _canonical_path(path):
+    """Canonical filesystem target: absolute, dot segments resolved,
+    /private/tmp folded to /tmp (macOS spelling of the same dir)."""
+    if not isinstance(path, str):
+        return path
+    resolved = os.path.normpath(os.path.abspath(path))
+    if resolved == "/private/tmp" \
+            or resolved.startswith("/private/tmp/"):
+        resolved = "/tmp" + resolved[len("/private/tmp"):]
+    return resolved
+
+
+def _canonical_params(action, params):
+    """Target identity only. Actor/agent/lane and non-target params
+    (owner, method GET-vs-HEAD, stale_seconds, idempotency_key) are
+    not identity: renaming any of them must not reset the global
+    attempt cap for the same action on the same target."""
+    if not isinstance(params, dict):
+        return params
+    if action == "retry-idempotent-read":
+        return {"target": _canonical_target(params.get("target"))}
+    if action == "requeue-failed-job":
+        inputs_hash = params.get("inputs_hash")
+        return {"job_id": params.get("job_id"),
+                "inputs_hash": inputs_hash.casefold()
+                if isinstance(inputs_hash, str) else inputs_hash}
+    if action == "clear-stale-lock":
+        return {"lock_path": _canonical_path(params.get("lock_path"))}
+    if action == "delete-own-temp":
+        return {"path": _canonical_path(params.get("path"))}
+    if action == "restart-own-worker":
+        return {"worker": params.get("worker")}
+    return {k: v for k, v in params.items()
+            if k not in ("owner", "actor", "agent", "lane")}
+
+
+def action_fingerprint(p):
+    """Global attempt-cap identity for an auto action: action +
+    canonical target, whatever id/actor/lane the proposal carries
+    and however the target is spelled (localhost alias, default
+    port, trailing slash, query order, percent-encoding). New ids,
+    renamed actors, and alias spellings do not reset the cap."""
+    action = p.get("action") or p.get("auto_action")
+    return hashlib.sha256(canonical({
+        "action": action,
+        "target": _canonical_params(action, p.get("action_params")),
+    }).encode("utf-8")).hexdigest()
+
+
+def _declared_max_attempts(p):
+    v = p.get("max_attempts", 3)
+    return v if isinstance(v, int) and not isinstance(v, bool) \
+        and 1 <= v <= 10 else 3
 
 
 def latest_lanes(checkins):
@@ -600,26 +948,54 @@ def decision_state(events):
     the proposal and pass its transition validation
     (_event_invalid_reason, below); invalid rows never change state,
     so a forged receipt/decision leaves the gate in the human queue.
-    `latest` is the latest VALID event."""
+    `latest` is the latest VALID event. Ack/claim/snooze are valid
+    only while pending and never change the phase: ack/claim keep the
+    item visible, snooze records snooze_until for the queue to defer.
+    Auto receipts are also counted globally per action fingerprint as
+    the log is walked, so a receipt past the fingerprint attempt cap
+    (or with a skipped/duplicated attempt number) is invalid."""
     state = {}
+    fp_receipts, fp_caps = {}, {}
     for r in events:
         did = r.get("id")
         if not isinstance(did, str) or not did:
             continue
         st = state.setdefault(did, {"proposal": None, "latest": None,
                                     "events": [], "valid": [],
-                                    "invalid": [], "phase": None})
+                                    "invalid": [], "phase": None,
+                                    "ack": None, "claim": None,
+                                    "snooze": None})
         st["events"].append(r)
+        if st["proposal"] is not None:
+            fp = action_fingerprint(st["proposal"])
+            st["prior_auto_receipts"] = fp_receipts.get(fp, 0)
+            st["auto_attempt_cap"] = fp_caps.get(fp)
         reason = _event_invalid_reason(st, r)
         if reason:
             st["invalid"].append({"event": r.get("event"),
                                   "reason": reason, "row": r})
             continue
-        if r.get("event") == "proposed":
+        ev = r.get("event")
+        if ev == "proposed":
             st["proposal"] = r
+            fp = action_fingerprint(r)
+            cap = _declared_max_attempts(r)
+            # A later proposal cannot raise the fingerprint cap.
+            fp_caps[fp] = min(fp_caps.get(fp, cap), cap)
+        elif ev in ("acknowledged", "ack"):
+            if st["ack"] is None:
+                st["ack"] = r  # first ack is the MTTA ack
+        elif ev == "claimed":
+            st["claim"] = r
+        elif ev == "snoozed":
+            st["snooze"] = r
+        elif ev == "auto_unblocked":
+            fp = action_fingerprint(st["proposal"])
+            fp_receipts[fp] = fp_receipts.get(fp, 0) + 1
         st["valid"].append(r)
         st["latest"] = r
-        st["phase"] = r.get("event")
+        if ev not in HANDLING_EVENTS:
+            st["phase"] = ev
     return state
 
 
@@ -698,10 +1074,27 @@ def cost_of_delay(row, downstream=0):
 
 
 # ---------------------------------------------------------------- queue
+def _deadline_urgency(p, now):
+    """Urgency floor from an explicit deadline_ts (never expires_ts:
+    expiry is when the ask dies, deadline is when it is due). A past
+    deadline is maximally urgent whatever urgency was claimed."""
+    deadline = _num(p, "deadline_ts")
+    if deadline is None:
+        return None
+    if deadline <= now:
+        return 1.0
+    ts = _ts(p, now)
+    if deadline > ts:
+        return _clamp01(1 - (deadline - now) / (deadline - ts))
+    return 0.95  # due within the proposal's own instant, still future
+
+
 def _rank_inputs(p, now, lanes, down):
     """Effective rank inputs. Claimed inputs are self-reported and
     hard-capped to [0, RANK_INPUT_CAP] whatever the proposer wrote
-    (99, -5, and 1e9 all land inside the cap; panel K4)."""
+    (99, -5, and 1e9 all land inside the cap; panel K4). Claimed
+    urgency/age also cannot bury an item: explicit-deadline urgency
+    and actual age are floors the claim may raise, never lower."""
     rank = p.get("rank") if isinstance(p.get("rank"), dict) else {}
     blocked = sum(1 for r in lanes.values()
                   if r.get("status") in ("blocked", "needs_human", "failed"))
@@ -716,13 +1109,17 @@ def _rank_inputs(p, now, lanes, down):
         blast = _clamp01(unblocks / blocked) if blocked else 0.0
     urgency = _num(rank, "urgency")
     if urgency is None:
-        deadline = _num(p, "deadline_ts", "expires_ts")
+        deadline = _num(p, "expires_ts")
         urgency = 0.0
         if deadline and deadline > _ts(p):
             urgency = _clamp01(1 - (deadline - now) / (deadline - _ts(p)))
-    age = _num(rank, "age")
-    if age is None:
-        age = _clamp01(max(0, now - _ts(p, now)) / 86400)
+    floor = _deadline_urgency(p, now)
+    if floor is not None:
+        urgency = max(_clamp01(urgency), floor)
+    age_claim = _num(rank, "age")
+    actual_age = _clamp01(max(0, now - _ts(p, now)) / 86400)
+    age = actual_age if age_claim is None \
+        else max(_clamp01(age_claim), actual_age)
     value = _num(rank, "value")
     if value is None:
         value = _clamp01(_num(p, "value") or 0.0)
@@ -730,16 +1127,38 @@ def _rank_inputs(p, now, lanes, down):
             dict(blast=blast, urgency=urgency, age=age, value=value).items()}
 
 
-def queue(events, checkins=(), now=None, limit=None):
+def _fingerprint_stats(state):
+    """(valid receipt counts, attempt caps) per action fingerprint
+    across the whole log: the global attempt cap's inputs."""
+    counts, caps = {}, {}
+    for st in state.values():
+        p = st["proposal"]
+        if p is None:
+            continue
+        fp = action_fingerprint(p)
+        cap = _declared_max_attempts(p)
+        caps[fp] = min(caps.get(fp, cap), cap)
+        if _valid_event(st, "auto_unblocked") is not None:
+            counts[fp] = counts.get(fp, 0) + 1
+    return counts, caps
+
+
+def queue(events, checkins=(), now=None, limit=None,
+          include_snoozed=False):
     """Ranked pending human decisions with cost-of-delay explain.
 
     Hard filters first: validly decided/terminal, expired (silence !=
     consent), class=auto that passes allowlist validation (a refused
     auto -- e.g. a gate disguised as auto -- surfaces as a gate, never
     hides). Unknown class/event and invalid/forged-looking terminal
-    rows fail toward the human. needs_human lanes with no proposal are
-    surfaced as gate items so nothing waits invisibly (back-compat
-    migration path). Score = DECISIONS.md rank score (self-reported
+    rows fail toward the human. needs_human lanes are surfaced as
+    synthesized gate items unless covered by a pending, unexpired
+    proposal for the same question (an expired/decided proposal or a
+    different question never hides a live ask; a human-snoozed
+    proposal still covers, since the human deferred that exact ask).
+    Snoozed items are deferred out of the queue until snooze_until
+    (include_snoozed=True shows them); ack/claim never hide.
+    Score = DECISIONS.md rank score (self-reported
     inputs capped to [0, 1]) + capped cost-of-delay bonus, hard
     ceiling SCORE_CAP. A proposal without evidence or a near-term
     expiry is demoted below every evidenced, expiring proposal and
@@ -753,13 +1172,12 @@ def queue(events, checkins=(), now=None, limit=None):
     lanes = latest_lanes(checkins)
     down = downstream_counts(lanes)
     state = decision_state(events)
-    items, covered = [], set()
+    fp_counts, fp_caps = _fingerprint_stats(state)
+    items, covered = [], {}
     for did, st in state.items():
         p = st["proposal"]
         if p is None:
             continue
-        if p.get("agent") and p.get("lane"):
-            covered.add(f"{p['agent']}/{p['lane']}")
         if st["phase"] != "proposed":
             continue  # validly terminal; invalid rows never settle it
         cls = p.get("class") if p.get("class") in ("gate", "choice", "auto") \
@@ -769,9 +1187,15 @@ def queue(events, checkins=(), now=None, limit=None):
             continue  # expired: re-propose, never decide stale
         note = ""
         if cls == "auto":
-            ok, reasons = auto_unblock_check(p, now)
+            fp = action_fingerprint(p)
+            ok, reasons = auto_unblock_check(
+                p, now, verify=True,
+                prior_attempts=fp_counts.get(fp, 0),
+                attempt_cap=fp_caps.get(fp))
             if ok and not st["invalid"]:
-                continue  # valid auto: executor lane, not human queue
+                continue  # valid auto: executor lane, not human queue;
+                # it does not cover a needs_human ask either -- if the
+                # lane still says it needs a human, that surfaces
             if ok:
                 cls = "gate"  # forged-looking rows surface, never silent
                 note = "; AUTO WITH INVALID EVENTS, surfaced as gate"
@@ -783,11 +1207,29 @@ def queue(events, checkins=(), now=None, limit=None):
             note += (f"; {len(st['invalid'])} invalid/forged-looking "
                      f"event(s) ignored: "
                      + "; ".join(iv["reason"] for iv in st["invalid"][:3]))
+        # Pending + unexpired + surfacing (or human-snoozed): covers a
+        # needs_human ask for the same question on this lane, only.
+        if p.get("agent") and p.get("lane"):
+            covered.setdefault(f"{p['agent']}/{p['lane']}", set()).add(
+                _norm_text(p.get("question")))
+        snooze_until = _num(st["snooze"], "snooze_until") \
+            if st["snooze"] else None
+        if snooze_until and snooze_until > now and not include_snoozed:
+            continue  # human deferred this exact ask; covered above
         items.append(_queue_item(did, p, cls, now, lanes, down, note=note,
-                                 invalid=st["invalid"]))
+                                 invalid=st["invalid"], handling=st))
     for k, r in lanes.items():
-        if r.get("status") == "needs_human" and k not in covered:
-            p = {"question": r.get("note") or f"{k} needs a human",
+        if r.get("status") != "needs_human":
+            continue
+        ask = _checkin_ask(r, k)
+        norm_ask = _norm_text(ask)
+        # Covered only by the same question, however short or
+        # symbolic the ask ("?", "n", "<$5?"): a different pending
+        # proposal on the lane never hides a live needs_human ask.
+        if norm_ask in covered.get(k, ()):
+            continue
+        if True:
+            p = {"question": ask,
                  "scope": f"check-in ask from {k}; no proposal recorded",
                  "evidence": [f"checkin:{k}"], "ts": _ts(r, now),
                  "agent": r.get("agent"), "lane": r.get("lane"),
@@ -801,7 +1243,8 @@ def queue(events, checkins=(), now=None, limit=None):
                 if f in r:
                     p[f] = r[f]
             items.append(_queue_item(f"checkin:{k}", p, "gate", now,
-                                     lanes, down, synthesized=True))
+                                     lanes, down, synthesized=True,
+                                     checkin=r))
     items = _dedupe_queue(items)
     items.sort(key=lambda x: (x["ranking_demoted"], -x["score"],
                               x["expires_ts"] or 2**62, x["ts"], x["id"]))
@@ -811,16 +1254,59 @@ def queue(events, checkins=(), now=None, limit=None):
 
 
 def _norm_text(v):
-    return re.sub(r"[\W_]+", " ", v.casefold()).strip() \
-        if isinstance(v, str) else ""
+    """Question/scope normalisation for coverage and dedupe.
+    Case/punctuation/whitespace fold, but < > $ % = - and \u2260
+    survive as tokens in position: "<$5" != ">$5", "$5" != "5%",
+    "<5" != "5", "-5" != "5" (the minus sign is meaning, not
+    punctuation), "a \u2260 b" != "a = b". ASCII "!=" folds to
+    \u2260 and the unicode minus/hyphen to "-", so spelling variants
+    of the same sign still match. Symbol-only asks keep their
+    symbol ("<" != ">"); a bare "?" normalises to "" and so is
+    covered only by a proposal whose question also normalises to
+    "" -- never by a different question."""
+    if not isinstance(v, str):
+        return ""
+    s = unicodedata.normalize("NFKC", v).casefold()\
+        .replace("\u2264", " <= ").replace("\u2265", " >= ")\
+        .replace("!=", " \u2260 ")\
+        .replace("\u2212", "-").replace("\u2010", "-")
+    s = re.sub(r"([<>$%=\-\u2260])", r" \1 ", s)
+    s = re.sub(r"(?:[^\w<>$%=\-\u2260]|_)+", " ", s)
+    return " ".join(s.split())
+
+
+def _checkin_ask(r, lane):
+    """The needs_human ask text for a check-in row: question, else
+    note, stripped; a missing/whitespace-only ask falls back to
+    "<lane> needs a human" (never a blank question a card cannot
+    record). Queue and propose-from-checkin share this so the card's
+    question hash matches what gets recorded."""
+    for field in ("question", "note"):
+        v = r.get(field) if isinstance(r, dict) else None
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return f"{lane} needs a human"
+
+
+def _score(inputs, cod, demoted):
+    base = 100 * (0.35 * inputs["blast"] + 0.25 * inputs["urgency"]
+                  + 0.20 * inputs["age"] + 0.20 * inputs["value"])
+    bonus = 25 * cod / (cod + 50) if cod else 0.0
+    score = min(base + bonus, SCORE_CAP)
+    return score * DEMOTION_FACTOR if demoted else score
 
 
 def _dedupe_queue(items):
     """Collapse spam copies: same normalized question + scope +
     option keys under different ids is one decision, one slot.
     The representative is the least-demoted, then gate-class, then
-    earliest copy; copies are named on it and never boost its
-    score. Distinct scope or options stay distinct decisions."""
+    earliest copy; copies are named on it and claimed rank/cost of a
+    copy never boosts its score. But lane/expiry/urgency of copies
+    are not hidden: duplicate lanes are listed, the representative
+    carries the earliest expiry, and deadline-derived urgency (never
+    claimed urgency) of the most urgent copy floors its urgency --
+    a calm copy cannot bury an overdue copy of the same decision.
+    Distinct scope or options stay distinct decisions."""
     groups, order = {}, []
     for it in items:
         opts = tuple(sorted(
@@ -845,17 +1331,41 @@ def _dedupe_queue(items):
         rep, dupes = group[0], group[1:]
         rep["duplicate_count"] = len(dupes)
         rep["duplicate_ids"] = [d["id"] for d in dupes[:20]]
+        lanes_of = sorted({f"{d['agent']}/{d['lane']}" for d in group
+                           if d.get("agent") and d.get("lane")})
+        rep["duplicate_lanes"] = lanes_of
+        expiries = [d["expires_ts"] for d in group if d["expires_ts"]]
+        rep["earliest_expires_ts"] = min(expiries) if expiries else None
+        deadline_urgency = max(
+            (d.get("deadline_urgency") or 0.0 for d in group), default=0.0)
+        rep["duplicate_deadline_urgency"] = round(deadline_urgency, 4)
         if dupes:
+            if rep["earliest_expires_ts"] and (
+                    not rep["expires_ts"]
+                    or rep["earliest_expires_ts"] < rep["expires_ts"]):
+                rep["expires_ts"] = rep["earliest_expires_ts"]
+            if deadline_urgency > rep["rank"]["urgency"]:
+                rep["rank"] = {**rep["rank"],
+                               "urgency": round(deadline_urgency, 4)}
+                rep["score"] = round(_score(
+                    rep["rank"], rep["cost_of_delay_per_hour"],
+                    rep["ranking_demoted"]), 2)
             rep["explain"] += (
                 f"; {len(dupes)} duplicate proposal(s) deduped "
                 f"(same question/scope/options): "
-                + ", ".join(rep["duplicate_ids"]))
+                + ", ".join(rep["duplicate_ids"])
+                + (f"; lanes {', '.join(lanes_of)}" if lanes_of else "")
+                + (f"; earliest expiry {rep['earliest_expires_ts']}"
+                   if rep["earliest_expires_ts"] else "")
+                + (f"; duplicate deadline urgency "
+                   f"{deadline_urgency:.2f}"
+                   if deadline_urgency else ""))
         out.append(rep)
     return out
 
 
 def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
-                note="", invalid=()):
+                note="", invalid=(), handling=None, checkin=None):
     inputs = _rank_inputs(p, now, lanes, down)
     base = 100 * (0.35 * inputs["blast"] + 0.25 * inputs["urgency"]
                   + 0.20 * inputs["age"] + 0.20 * inputs["value"])
@@ -865,9 +1375,7 @@ def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
         p, down.get(key, 0) if key else 0)
     bonus = 25 * cod / (cod + 50) if cod else 0.0
     demotion = _demotion_reasons(p, now)
-    score = min(base + bonus, SCORE_CAP)
-    if demotion:
-        score *= DEMOTION_FACTOR
+    score = _score(inputs, cod, bool(demotion))
     wait_h = max(0.0, (now - _ts(p, now)) / 3600)
     explain = (f"score {score:.1f} = rank {base:.1f} "
                f"(blast {inputs['blast']:.2f} urgency {inputs['urgency']:.2f} "
@@ -879,9 +1387,15 @@ def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
                + (f"; DEMOTED below evidenced/expiring items "
                   f"(score x{DEMOTION_FACTOR}): {'; '.join(demotion)}"
                   if demotion else "")
-               + ("; synthesized from needs_human check-in" if synthesized
-                  else "") + note)
+               + ("; synthesized from needs_human check-in; record it "
+                  "first (propose --from-checkin), then act"
+                  if synthesized else "") + note)
     expires = _num(p, "expires_ts")
+    handling = handling or {}
+    ack, claim, snooze = (handling.get("ack"), handling.get("claim"),
+                          handling.get("snooze"))
+    snooze_until = _num(snooze, "snooze_until") if snooze else None
+    checkable = _checkable_evidence(p)
     return {"id": did, "class": cls,
             "question": p.get("question") if isinstance(
                 p.get("question"), str) else "",
@@ -890,13 +1404,32 @@ def _queue_item(did, p, cls, now, lanes, down, synthesized=False,
             "scope": p.get("scope") if isinstance(p.get("scope"), str)
             else "",
             "evidence": _evidence_list(p),
+            "evidence_checkable": bool(checkable),
+            "checkable_evidence": checkable,
             "expires_ts": int(expires) if expires and expires > 0 else None,
+            "deadline_ts": int(_num(p, "deadline_ts"))
+                           if _num(p, "deadline_ts") else None,
+            "deadline_urgency": round(_deadline_urgency(p, now) or 0.0, 4),
             "ts": _ts(p, now), "score": round(score, 2),
             "rank": inputs,
-            "rank_source": "self-reported (capped to [0, 1])",
+            "rank_source": "self-reported (capped to [0, 1]); "
+                           "deadline/age floors applied",
             "ranking_demoted": bool(demotion),
             "demotion_reasons": demotion,
             "duplicate_count": 0, "duplicate_ids": [],
+            "duplicate_lanes": [], "earliest_expires_ts": None,
+            "duplicate_deadline_urgency": 0.0,
+            "acknowledged": ack is not None,
+            "acked_by": ack.get("actor") if ack else None,
+            "ack_ts": _ts(ack) if ack else None,
+            "claimed_by": claim.get("actor") if claim else None,
+            "claim_until": int(_num(claim, "claim_until"))
+                           if claim and _num(claim, "claim_until")
+                           else None,
+            "snoozed": bool(snooze_until and snooze_until > now),
+            "snoozed_until": int(snooze_until) if snooze_until else None,
+            "checkin_ts": _ts(checkin, now) if checkin else None,
+            "propose_from_checkin": key if synthesized else None,
             "agent": p.get("agent") if isinstance(p.get("agent"), str)
             else None,
             "lane": p.get("lane") if isinstance(p.get("lane"), str)
@@ -1126,7 +1659,8 @@ def what_if(events, checkins, did, choice=None, wait_hours=24, now=None):
         raise DecisionError(
             f"wait_hours must be finite and within "
             f"[0, {MAX_WAIT_HOURS:g}], got {wait_hours!r}", 2)
-    items = {i["id"]: i for i in queue(events, checkins, now)}
+    items = {i["id"]: i for i in queue(events, checkins, now,
+                                       include_snoozed=True)}
     it = items.get(did)
     if it is None:
         raise DecisionError(f"no pending decision {did!r}", 4)
@@ -1166,6 +1700,100 @@ def _own_ids(p):
     return {x for x in own if isinstance(x, str) and x}
 
 
+def _slug(v):
+    return re.sub(r"[^a-z0-9]+", "-", v.casefold()).strip("-") \
+        if isinstance(v, str) else ""
+
+
+def _own_slugs(p, owner=None):
+    """Namespace slugs that prove a temp/lock path is the proposer's
+    own: the full actor slug, the agent/lane slug, the lane slug,
+    and the declared owner's slug (a/x -> a-x, lane ask -> ask).
+    The agent alone is too broad (shared by every lane) and the
+    owner string alone proves nothing -- the slug must be in the
+    path, or an owner file must name the owner (see below)."""
+    slugs = {_slug(p.get("actor")), _slug(p.get("lane")),
+             _slug(owner)}
+    if p.get("agent") and p.get("lane"):
+        slugs.add(_slug(f"{p['agent']}/{p['lane']}"))
+    return {x for x in slugs if x}
+
+
+def _path_has_slug(path, slugs):
+    """True iff a slug's tokens appear consecutively in the path
+    tokens: /tmp/a-x/scratch, /tmp/a/x/scratch, and
+    /tmp/a-x-scratch.bin all carry slug a-x; /tmp/ax/ and
+    /tmp/a/other/x do not."""
+    tokens = _word_tokens(path.replace("/", " "))
+    for slug in slugs:
+        parts = slug.split("-")
+        n = len(parts)
+        if any(tokens[i:i + n] == parts
+               for i in range(len(tokens) - n + 1)):
+            return True
+    return False
+
+
+def _owner_file_reasons(path, own, field):
+    """[] iff an owner file names one of the own ids: "<path>.owner"
+    beside the file, or ".fleet-owner" in its directory, containing
+    exactly an own id (actor / lane / agent/lane) on its first line.
+    A symlink owner file proves nothing. The file must survive
+    execution for receipt re-validation to keep passing -- delete
+    the temp/lock, keep the owner file."""
+    parent = os.path.dirname(os.path.abspath(path))
+    candidates = [path + ".owner"]
+    # A directory owner file claims its directory: never a shared
+    # temp root or the filesystem root (that would claim every
+    # lane's files there), only a directory of one's own.
+    if parent != os.sep and parent not in _temp_roots():
+        candidates.append(os.path.join(parent, ".fleet-owner"))
+    present = []
+    for cand in candidates:
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            present.append(f"{field} owner file {cand} is not a "
+                           f"regular file (symlink owner file "
+                           f"proves nothing)")
+            continue
+        if hasattr(os, "geteuid") \
+                and st.st_uid not in (os.getuid(), os.geteuid()):
+            present.append(f"{field} owner file {cand} owned by "
+                           f"uid {st.st_uid}, not this user")
+            continue
+        try:
+            with open(cand, encoding="utf-8", errors="strict") as fh:
+                lines = fh.read(512).splitlines()
+            named = lines[0].strip() if lines else ""
+        except (OSError, UnicodeDecodeError) as e:
+            present.append(f"{field} owner file {cand} "
+                           f"unreadable: {e}")
+            continue
+        if named in own:
+            return []
+        present.append(f"{field} owner file {cand} names "
+                       f"{named!r}, not the proposing lane "
+                       f"{sorted(own)} (not own)")
+    if present:
+        return present
+    return [f"{field} {path} carries no actor/lane slug in its path "
+            f"and no owner file ({' or '.join(candidates)}) naming "
+            f"the owner; an owner string matching the actor proves "
+            f"nothing (own only)"]
+
+
+def _own_path_reasons(p, path, owner, field):
+    """Own-path proof for delete-own-temp / clear-stale-lock: slug
+    in path (structural, re-checkable from the receipt alone) or a
+    matching owner file on disk. Neither -> refused, both modes."""
+    if _path_has_slug(path, _own_slugs(p, owner)):
+        return []
+    return _owner_file_reasons(path, _own_ids(p), field)
+
+
 def _strings(obj):
     if isinstance(obj, str):
         yield obj
@@ -1177,10 +1805,136 @@ def _strings(obj):
             yield from _strings(v)
 
 
-def _action_params_reasons(p, action):
+def _temp_roots():
+    roots = []
+    for r in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/private/tmp"):
+        for cand in (os.path.normpath(r), os.path.realpath(r)):
+            if cand not in roots:
+                roots.append(cand)
+    return roots
+
+
+def _under(path, root):
+    path, root = os.path.normpath(path), os.path.normpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def _parent_symlink(path, stop_at=None):
+    """First symlinked parent component of path, walking up to (but
+    not including) stop_at, or to the filesystem root."""
+    parent = os.path.dirname(os.path.abspath(path))
+    stop = os.path.normpath(stop_at) if stop_at else os.sep
+    while parent != stop and parent != os.sep:
+        try:
+            if stat.S_ISLNK(os.lstat(parent).st_mode):
+                return parent
+        except OSError:
+            return None
+        parent = os.path.dirname(parent)
+    return None
+
+
+def _stat_reasons(path, field, now, verify, min_age=None, own_uid=False):
+    """Filesystem verification for delete-own-temp / clear-stale-lock.
+    Structural mode (verify=False, receipt re-validation) refuses only
+    provably-bad present state -- a symlink, a directory, a too-young
+    lock -- and ignores a file recreated after `now` (the receipt
+    time), since execution may have removed/recreated it. Verified
+    mode (queue/executor) additionally requires the file to exist
+    right now as an own regular file meeting the age floor."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return [f"{field} not verified: {path} does not exist"] \
+            if verify else []
+    except OSError as e:
+        return [f"{field} not verified: cannot stat {path}: {e}"]
+    if not verify and now is not None and st.st_mtime > now:
+        return []  # recreated after the receipt; not this receipt's file
+    reasons = []
+    if stat.S_ISLNK(st.st_mode):
+        reasons.append(f"{field} {path} is a symlink (refused: "
+                       f"regular file only, no symlink)")
+    elif not stat.S_ISREG(st.st_mode):
+        reasons.append(f"{field} {path} is not a regular file")
+    if verify and now is not None and st.st_mtime > now:
+        reasons.append(f"{field} {path} is future-dated "
+                       f"(mtime after now; age unverifiable)")
+    if min_age is not None and now is not None \
+            and now - st.st_mtime < min_age:
+        reasons.append(
+            f"{field} {path} age {max(0, int(now - st.st_mtime))}s "
+            f"< stale_seconds {min_age:g} by stat mtime "
+            f"(not stale yet)")
+    if own_uid and hasattr(os, "geteuid") \
+            and st.st_uid not in (os.getuid(), os.geteuid()):
+        reasons.append(f"{field} {path} owned by uid {st.st_uid}, "
+                       f"not this user (own temp only)")
+    return reasons
+
+
+def _read_target_reasons(target):
+    """retry-idempotent-read target: internal, read-only, verified by
+    shape. No external GET (any non-local host), no mutating GET
+    (mutating verb in path/query, however encoded), no credentials,
+    no file/other schemes. A method label alone proves nothing."""
+    reasons = []
+    decoded = target
+    for _ in range(3):
+        un = urllib.parse.unquote(decoded)
+        if un == decoded:
+            break
+        decoded = un
+    # CamelCase/concatenated/synonym verbs count: deleteUser,
+    # approveAll, purge, reset, shutdown, transfer all mutate.
+    hit = _mutating_hits(decoded)
+    if hit:
+        reasons.append(f"target names a mutating operation {hit} "
+                       f"(mutating GET refused; read-only only)")
+    if "://" in decoded:
+        parts = urllib.parse.urlsplit(decoded)
+        if parts.scheme not in ("http", "https"):
+            reasons.append("target URL scheme is not http/https")
+        host = (parts.hostname or "").casefold()
+        local = host in ("localhost", "127.0.0.1", "::1") \
+            or host.endswith((".local", ".internal"))
+        if not local:
+            reasons.append(f"target host {host or '?'} is external "
+                           f"(no external GET auto-unblock)")
+        if parts.username or parts.password:
+            reasons.append("target URL carries credentials")
+        if parts.fragment:
+            reasons.append("target URL carries a fragment")
+    elif decoded.startswith("//"):
+        reasons.append("protocol-relative target is external "
+                       "(no external GET auto-unblock)")
+    else:
+        m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", decoded)
+        if m and m.group(1).casefold() not in (
+                "read", "lane", "status", "check", "health"):
+            reasons.append(f"target scheme {m.group(1)!r} is not an "
+                           f"internal read reference")
+        elif not m and not decoded.startswith("/") \
+                and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*",
+                                     decoded.split("?")[0]):
+            reasons.append("target is not an internal read reference")
+    if "?" in decoded:
+        for k, _v in urllib.parse.parse_qsl(
+                decoded.split("?", 1)[1], keep_blank_values=True):
+            if k.casefold() in ("token", "password", "secret",
+                                "api_key", "apikey", "auth",
+                                "credential", "credentials"):
+                reasons.append(f"target query carries credential "
+                               f"parameter {k!r}")
+    return reasons
+
+
+def _action_params_reasons(p, action, now=None, verify=False):
     """Structured per-action validation: the receipt authorises exactly
     these params, so params are where blast radius is bounded. Unknown
-    or missing keys refuse -- a novel variant is a human decision."""
+    or missing keys refuse -- a novel variant is a human decision.
+    verify=True (queue/executor path) additionally stats the
+    filesystem targets; structural mode refuses provably-bad state."""
     params = p.get("action_params")
     if not isinstance(params, dict):
         return ["action_params missing/not an object (structured "
@@ -1211,10 +1965,8 @@ def _action_params_reasons(p, action):
         if str(params["method"]).upper() not in ("GET", "HEAD"):
             reasons.append(f"method {params['method']!r} is not a "
                            f"read-only GET/HEAD")
-        if _clean_str(params["target"], "target") \
-                and "://" in params["target"] \
-                and not params["target"].startswith(("http://", "https://")):
-            reasons.append("target URL scheme is not http/https")
+        if _clean_str(params["target"], "target"):
+            reasons += _read_target_reasons(params["target"])
     elif action == "requeue-failed-job":
         if not isinstance(params["job_id"], str) \
                 or not NAME.match(params["job_id"]):
@@ -1226,17 +1978,32 @@ def _action_params_reasons(p, action):
                            "inputs, bound)")
     elif action == "clear-stale-lock":
         lp = params["lock_path"]
+        stale = params["stale_seconds"]
+        stale_ok = isinstance(stale, (int, float)) \
+            and not isinstance(stale, bool) and 60 <= stale <= 86400
         if _clean_str(lp, "lock_path"):
             if ".." in lp.split("/"):
                 reasons.append("lock_path contains ..")
             if "lock" not in lp.rsplit("/", 1)[-1]:
                 reasons.append("lock_path basename does not name a lock")
+            # Verified by stat: an own regular lock file, no symlink
+            # in the path, whose mtime age meets stale_seconds; and
+            # own by slug-in-path or owner file, not by declaration.
+            reasons += _stat_reasons(
+                lp, "lock_path", now, verify,
+                min_age=stale if stale_ok else None, own_uid=True)
+            reasons += _own_path_reasons(p, lp, params["owner"],
+                                         "lock_path")
+            lp_abs = os.path.abspath(lp)
+            stop = next((r for r in _temp_roots()
+                         if _under(lp_abs, r)), None)
+            link = _parent_symlink(lp, stop_at=stop)
+            if link:
+                reasons.append(f"lock_path parent {link} is a symlink")
         if params["owner"] not in own:
             reasons.append(f"lock owner {params['owner']!r} is not the "
                            f"proposing lane {sorted(own)} (own locks only)")
-        stale = params["stale_seconds"]
-        if not isinstance(stale, (int, float)) \
-                or isinstance(stale, bool) or not 60 <= stale <= 86400:
+        if not stale_ok:
             reasons.append("stale_seconds must be within [60, 86400]")
     elif action == "delete-own-temp":
         path = params["path"]
@@ -1244,11 +2011,44 @@ def _action_params_reasons(p, action):
             segs = [x for x in path.split("/") if x not in ("", ".")]
             if ".." in segs:
                 reasons.append("path contains ..")
-            temp_at = [i for i, x in enumerate(segs)
-                       if x in ("tmp", "temp", "scratch", ".tmp")]
-            if not temp_at or temp_at[-1] >= len(segs) - 1:
+            if os.path.isabs(path):
+                resolved = os.path.normpath(path)
+                root = next((r for r in _temp_roots()
+                             if _under(resolved, r)
+                             and resolved != r), None)
+                if root is None:
+                    reasons.append(
+                        "path is not a file under the system temp "
+                        "directory (own temp only; a tmp segment "
+                        "elsewhere does not qualify)")
+            elif segs and segs[0] in ("tmp", "temp", "scratch", ".tmp") \
+                    and len(segs) >= 2:
+                root = os.path.join(os.getcwd(), segs[0])
+                resolved = os.path.normpath(
+                    os.path.join(os.getcwd(), path))
+                if not _under(resolved, root):
+                    reasons.append("path escapes its temp directory")
+            else:
+                root, resolved = None, path
                 reasons.append("path is not a file under a "
                                "tmp/temp/scratch directory (own temp only)")
+            if root is not None and ".." not in segs:
+                # Verified by stat: own regular file, no symlink
+                # (final component or any parent below the temp root).
+                reasons += _stat_reasons(resolved, "path", now, verify,
+                                         own_uid=True)
+                link = _parent_symlink(resolved, stop_at=root)
+                if link:
+                    reasons.append(f"path parent {link} is a symlink")
+                if verify and os.path.lexists(resolved) \
+                        and not any(_under(os.path.realpath(resolved), r)
+                                    for r in _temp_roots() + [root]):
+                    reasons.append("path resolves outside the temp "
+                                   "directory (symlink escape)")
+            # Own by slug-in-path or owner file, not by declaration:
+            # any lane can write owner == its own actor string.
+            reasons += _own_path_reasons(p, path, params["owner"],
+                                         "path")
         if params["owner"] not in own:
             reasons.append(f"temp owner {params['owner']!r} is not the "
                            f"proposing lane {sorted(own)} (own temp only)")
@@ -1259,10 +2059,14 @@ def _action_params_reasons(p, action):
     return reasons
 
 
-def auto_unblock_check(p, now):
+def auto_unblock_check(p, now, verify=False, prior_attempts=None,
+                       attempt_cap=None):
     """(ok, reasons) -- every allowlist condition, fail toward human.
     Explicit declarations required: absence of reversible/idempotent/
-    outward evidence is a refusal, not a pass."""
+    outward evidence is a refusal, not a pass. verify=True stats the
+    filesystem params (queue/executor path); structural mode is for
+    receipt re-validation. prior_attempts/attempt_cap enforce the
+    global per-fingerprint attempt cap when the caller has the log."""
     reasons = []
     action = p.get("action") or p.get("auto_action")
     if p.get("class") != "auto":
@@ -1271,7 +2075,8 @@ def auto_unblock_check(p, now):
         reasons.append(f"action {action!r} not on allowlist "
                        f"{sorted(AUTO_ALLOWLIST)}")
     else:
-        reasons += _action_params_reasons(p, action)
+        reasons += _action_params_reasons(p, action, now=now,
+                                          verify=verify)
     if not isinstance(p.get("actor"), str) or not p["actor"]:
         reasons.append("proposer actor missing")
     if not isinstance(p.get("question"), str) or not p["question"].strip():
@@ -1288,9 +2093,12 @@ def auto_unblock_check(p, now):
     if not isinstance(evidence, list) or not evidence \
             or not all(isinstance(e, str) and e for e in evidence):
         reasons.append("evidence must be a non-empty list of strings")
-    text = " ".join(_strings([p.get("question"), p.get("scope"),
-                              p.get("options"), p.get("evidence"),
-                              p.get("action_params")])).lower()
+    elif not _checkable_evidence(p):
+        reasons.append("evidence not checkable (no reference a human "
+                       "can re-check)")
+    text = " ".join(_word_tokens(" ".join(_strings(
+        [p.get("question"), p.get("scope"), p.get("options"),
+         p.get("evidence"), p.get("action_params")]))))
     hit = sorted(set(_GATE_RE.findall(text)))
     if hit:
         reasons.append(f"gate words in question/scope/options/evidence/"
@@ -1300,12 +2108,37 @@ def auto_unblock_check(p, now):
         reasons.append("expires_ts missing (no standing auto authorisation)")
     elif now >= expires:
         reasons.append("expired")
+    elif expires - now > AUTO_MAX_EXPIRY_SECONDS:
+        reasons.append("expires_ts more than 7d out "
+                       "(auto expiry cap 7d; no standing authorisation)")
+    ts = _num(p, "ts")
+    if ts is not None and ts > now + 300:
+        reasons.append("future-dated proposal")
+    if ts is not None and expires is not None \
+            and expires - ts > AUTO_MAX_EXPIRY_SECONDS:
+        reasons.append("expiry window from proposal ts exceeds 7d "
+                       "(auto expiry cap 7d)")
     attempt, max_attempts = p.get("attempt", 1), p.get("max_attempts", 3)
-    if not all(isinstance(x, int) and not isinstance(x, bool)
-               for x in (attempt, max_attempts)) \
-            or not 1 <= attempt <= max_attempts <= 10:
+    attempt_ok = all(isinstance(x, int) and not isinstance(x, bool)
+                     for x in (attempt, max_attempts)) \
+        and 1 <= attempt <= max_attempts <= 10
+    if not attempt_ok:
         reasons.append(f"attempt/max_attempts {attempt!r}/"
                        f"{max_attempts!r} outside 1<=attempt<=max<=10")
+    elif prior_attempts is not None:
+        cap = attempt_cap if isinstance(attempt_cap, int) \
+            and not isinstance(attempt_cap, bool) else max_attempts
+        cap = min(cap, max_attempts, 10)
+        if prior_attempts >= cap:
+            reasons.append(
+                f"global attempt cap reached for this action "
+                f"fingerprint: {prior_attempts} prior receipt(s) "
+                f">= cap {cap} (new proposal ids do not reset it)")
+        elif attempt != prior_attempts + 1:
+            reasons.append(
+                f"attempt {attempt} != prior global receipts + 1 "
+                f"({prior_attempts + 1}) for this action fingerprint "
+                f"(attempts are counted globally, not per id)")
     return (not reasons), reasons
 
 
@@ -1315,7 +2148,8 @@ def _receipt_id(p):
             f"{proposal_hash(p)[:16]}")
 
 
-def _receipt_invalid_reason(p, row):
+def _receipt_invalid_reason(p, row, prior_attempts=None,
+                            attempt_cap=None):
     """Re-validate an auto_unblocked row against its proposal. Only
     receipts the executor path could have minted -- bound hashes,
     policy actor, executor via, deterministic receipt_id, exact undo,
@@ -1341,7 +2175,12 @@ def _receipt_invalid_reason(p, row):
     ts = _num(row, "ts")
     if ts is None:
         return "auto_unblocked ts missing"
-    ok, reasons = auto_unblock_check(p, int(ts))
+    # Structural re-validation only: the verified filesystem state
+    # (temp file, lock) may legitimately be gone/recreated after
+    # execution. The global attempt count still applies.
+    ok, reasons = auto_unblock_check(
+        p, int(ts), prior_attempts=prior_attempts,
+        attempt_cap=attempt_cap)
     if not ok:
         return "auto_unblocked proposal fails allowlist validation: " \
             + "; ".join(reasons)
@@ -1349,8 +2188,14 @@ def _receipt_invalid_reason(p, row):
 
 
 def _is_human_actor(actor):
-    return actor == "human" or (isinstance(actor, str)
-                                 and actor.startswith("human:"))
+    """Allowlisted human actor shapes only: "human" or
+    "human:<surface>" with a plain surface slug. "human:",
+    "human:lane/x", and every policy:* actor are not human -- in
+    particular no policy actor may ack/claim/snooze a gate away.
+    fullmatch, not match: "$" alone lets "human\n" / "human:cam\n"
+    through as human."""
+    return isinstance(actor, str) \
+        and _HUMAN_ACTOR_RE.fullmatch(actor) is not None
 
 
 def _event_invalid_reason(st, r):
@@ -1375,6 +2220,31 @@ def _event_invalid_reason(st, r):
     if reason:
         return reason + "; ignored, decision stays pending"
     phase = st["phase"]
+    if ev in HANDLING_EVENTS:
+        if phase != "proposed":
+            return f"{ev} after terminal {phase} ignored (absorbing)"
+        if not _is_human_actor(r.get("actor")):
+            return f"{ev} actor is not human (a lane cannot ack/" \
+                   f"claim/snooze its own gate)"
+        ts = _num(r, "ts")
+        if ts is None:
+            return f"{ev} without ts ignored"
+        if _num(p, "ts") is not None and ts < _num(p, "ts"):
+            return f"{ev} before proposal ts ignored"
+        expires = _num(p, "expires_ts")
+        if expires is not None and ts >= expires:
+            return f"{ev} at/after expiry ignored"
+        if ev == "snoozed":
+            until = _num(r, "snooze_until")
+            if until is None or not ts <= until \
+                    <= ts + MAX_SNOOZE_SECONDS:
+                return "snoozed snooze_until outside [ts, ts+7d] ignored"
+        if ev == "claimed":
+            until = _num(r, "claim_until")
+            if until is not None and not ts < until \
+                    <= ts + MAX_CLAIM_SECONDS:
+                return "claimed claim_until outside (ts, ts+7d] ignored"
+        return None
     if ev in ("decided", "rejected", "expired", "auto_unblocked"):
         if phase != "proposed":
             return f"{ev} after terminal {phase} ignored (absorbing)"
@@ -1385,17 +2255,35 @@ def _event_invalid_reason(st, r):
                 return "superseded undo does not name the live receipt"
         elif phase != "proposed":
             return f"superseded after terminal {phase} ignored (absorbing)"
-    elif ev == "executed":
-        if phase not in ("decided", "auto_unblocked"):
-            return f"executed from {phase} ignored"
-        if not isinstance(r.get("idempotency_key"), str) \
-                or not r["idempotency_key"]:
-            return "executed without idempotency_key ignored"
-    elif ev == "verified":
-        if phase not in ("decided", "auto_unblocked", "executed"):
-            return f"verified from {phase} ignored"
-        if not isinstance(r.get("check"), str) or not r["check"]:
-            return "verified without check ignored"
+    elif ev in ("executed", "verified"):
+        # After an auto-unblock, only the executor actor bound to the
+        # live receipt may report execution/verification. A forged
+        # executed row (lane actor, no/wrong receipt binding) is
+        # invalid and cannot block undo of the receipt.
+        receipt = _valid_event(st, "auto_unblocked")
+        if receipt is not None and phase in (
+                "auto_unblocked", "executed", "verified"):
+            action = receipt.get("action")
+            if r.get("actor") != f"policy:{action}" \
+                    or r.get("via") != EXECUTOR_VIA \
+                    or r.get("receipt_id") != receipt.get("receipt_id"):
+                return (f"{ev} after auto_unblocked is not bound to "
+                        f"the live receipt by the executor actor "
+                        f"(policy:{action} + via + receipt_id); "
+                        f"ignored, undo remains available")
+        if ev == "executed":
+            if phase not in ("decided", "auto_unblocked"):
+                return f"executed from {phase} ignored"
+            if not isinstance(r.get("idempotency_key"), str) \
+                    or not r["idempotency_key"]:
+                return "executed without idempotency_key ignored"
+            if "result" not in r:
+                return "executed without result ignored"
+        else:
+            if phase not in ("decided", "auto_unblocked", "executed"):
+                return f"verified from {phase} ignored"
+            if not isinstance(r.get("check"), str) or not r["check"]:
+                return "verified without check ignored"
     if ev == "decided":
         keys = [o.get("key") for o in p.get("options") or []
                 if isinstance(o, dict)]
@@ -1412,11 +2300,26 @@ def _event_invalid_reason(st, r):
         if not _is_human_actor(r.get("actor")):
             return f"{ev} actor is not human"
     elif ev == "expired":
+        # Allowlist, not prefix: only a human or policy:expiry may
+        # record expiry, and only at/after expires_ts. Any other
+        # policy:* actor (policy:whatever a lane invents), or an
+        # expiry stamped before the deadline, is ignored and the
+        # gate stays pending -- expiry must not hide a live ask.
         if not (_is_human_actor(r.get("actor"))
-                or str(r.get("actor", "")).startswith("policy:")):
-            return "expired actor is not human/policy"
+                or r.get("actor") in EXPIRY_POLICY_ACTORS):
+            return ("expired actor is not human or the allowlisted "
+                    "policy:expiry actor")
+        expires, ts = _num(p, "expires_ts"), _num(r, "ts")
+        if expires is None:
+            return "expired without expires_ts ignored (no deadline, "                   "nothing to expire)"
+        if ts is None or ts < expires \
+                or (_num(p, "ts") is not None and ts < _num(p, "ts")):
+            return ("expired before expires_ts ignored (silence is "
+                    "not consent and the deadline has not passed)")
     elif ev == "auto_unblocked":
-        return _receipt_invalid_reason(p, r)
+        return _receipt_invalid_reason(
+            p, r, prior_attempts=st.get("prior_auto_receipts", 0),
+            attempt_cap=st.get("auto_attempt_cap"))
     return None
 
 
@@ -1430,21 +2333,41 @@ def auto_unblock(path, now=None, apply=False):
     now = int(time.time()) if now is None else int(now)
 
     def candidates(events):
+        state = decision_state(events)
+        fp_counts, fp_caps = _fingerprint_stats(state)
         out = []
-        for did, st in decision_state(events).items():
+        for did, st in state.items():
             p = st["proposal"]
             if p is None or st["phase"] != "proposed":
                 continue
             if p.get("class") != "auto" and not (p.get("action")
                                                  or p.get("auto_action")):
                 continue
-            ok, reasons = auto_unblock_check(p, now)
+            fp = action_fingerprint(p)
+            prior = fp_counts.get(fp, 0)
+            ok, reasons = auto_unblock_check(
+                p, now, verify=True, prior_attempts=prior,
+                attempt_cap=fp_caps.get(fp))
+            snooze_until = _num(st["snooze"], "snooze_until") \
+                if st["snooze"] else None
+            if snooze_until and snooze_until > now:
+                ok = False
+                reasons = reasons + [
+                    f"snoozed by a human until {int(snooze_until)}; "
+                    f"executor defers"]
+            if ok:
+                # Count this batch's receipts too: duplicate pending
+                # copies in one apply cannot each spend attempt N.
+                fp_counts[fp] = prior + 1
             action = p.get("action") or p.get("auto_action")
             out.append((p, {"id": did, "action": action, "ok": ok,
                             "reasons": reasons,
                             "undo": AUTO_ALLOWLIST.get(action),
                             "mode": "apply" if apply else "dry-run",
                             "receipt_id": _receipt_id(p),
+                            "action_fingerprint": fp,
+                            "prior_attempts": prior,
+                            "attempt_cap": fp_caps.get(fp),
                             **_binding(p)}))
         return out
 
@@ -1481,7 +2404,10 @@ def auto_unblock(path, now=None, apply=False):
 def undo_auto_unblock(path, did, actor="human", now=None):
     """Reverse an auto-unblock receipt by appending a bound superseding
     event (history is never edited). Idempotent: repeating the undo
-    returns the recorded supersede and appends nothing."""
+    returns the recorded supersede and appends nothing. A forged
+    executed/verified row is invalid in state derivation (only the
+    executor actor bound to the live receipt counts), so it cannot
+    block undo; a genuine executor-bound executed row does."""
     now = int(time.time()) if now is None else int(now)
     if not _is_human_actor(actor):
         raise DecisionError("undo actor must be human", 4)
@@ -1506,6 +2432,300 @@ def undo_auto_unblock(path, did, actor="human", now=None):
             lambda stored: stored[0]
 
     return _transact(path, builder, privileged=True)
+
+
+# ---------------------------------------------------------------- propose
+def _validate_proposal(p, now):
+    """Shape-check a proposal before recording it. Returns a clean
+    copy; refuses anything act/auto-unblock could not later bind."""
+    if not isinstance(p, dict):
+        raise DecisionError("proposal must be an object", 2)
+    p = dict(p)
+    did = p.get("id")
+    if not isinstance(did, str) or not did or len(did) > 200 \
+            or any(c.isspace() or ord(c) < 32 for c in did):
+        raise DecisionError(f"proposal id {did!r} must be a non-empty "
+                            f"string without whitespace/control", 2)
+    for field in ("question", "scope"):
+        if not isinstance(p.get(field), str) or not p[field].strip():
+            raise DecisionError(f"proposal {field} missing", 2)
+    options = p.get("options")
+    if not isinstance(options, list) or not options:
+        raise DecisionError("proposal options must be a non-empty list", 2)
+    keys = []
+    clean_options = []
+    for o in options:
+        if not isinstance(o, dict) or not isinstance(o.get("key"), str) \
+                or not o["key"] or any(c.isspace() for c in o["key"]):
+            raise DecisionError(f"option {o!r} needs a plain key", 2)
+        if o["key"] in keys:
+            raise DecisionError(f"duplicate option key {o['key']!r}", 2)
+        keys.append(o["key"])
+        clean_options.append({
+            "key": o["key"],
+            "label": o.get("label") if isinstance(o.get("label"), str)
+                     and o["label"] else o["key"],
+            "consequence": o.get("consequence")
+                           if isinstance(o.get("consequence"), str)
+                           else "",
+            **({"default": True} if o.get("default") else {})})
+    p["options"] = clean_options
+    cls = p.get("class", "gate")
+    if cls not in ("gate", "choice", "auto"):
+        raise DecisionError(f"proposal class {cls!r} not in "
+                            f"gate/choice/auto", 2)
+    p["class"] = cls
+    if not isinstance(p.get("actor"), str) or not p["actor"]:
+        p["actor"] = (f"{p['agent']}/{p['lane']}"
+                      if p.get("agent") and p.get("lane") else "human")
+    evidence = p.get("evidence", [])
+    if not isinstance(evidence, list) \
+            or not all(isinstance(e, str) for e in evidence):
+        raise DecisionError("proposal evidence must be a list of "
+                            "strings", 2)
+    for field in ("expires_ts", "deadline_ts", "ts"):
+        if field in p and p[field] is not None \
+                and _num(p, field) is None:
+            raise DecisionError(f"proposal {field} must be epoch "
+                                f"seconds", 2)
+    for field in ("agent", "lane"):
+        if field in p and p[field] is not None \
+                and not isinstance(p[field], str):
+            raise DecisionError(f"proposal {field} must be a string", 2)
+    expires = _num(p, "expires_ts")
+    if expires is not None and now >= expires:
+        raise DecisionError("proposal already expired; do not record "
+                            "a stale ask", 4)
+    p.update({"v": 1, "event": "proposed",
+              "ts": int(_num(p, "ts") or now)})
+    for k in ("hash", "prev_hash", "proposal_hash", "scope_hash",
+              "question_hash", "receipt_id", "undo", "undo_of", "via"):
+        p.pop(k, None)
+    return p
+
+
+def _same_proposal(a, b):
+    fields = ("question", "scope", "options", "agent", "lane", "class")
+    return all(a.get(f) == b.get(f) for f in fields)
+
+
+def propose(path, proposal, now=None):
+    """Record a proposal (the propose CLI). Idempotent for the exact
+    same id+question+scope+options+lane: returns the recorded
+    proposal and appends nothing, so a card's propose-then-act chain
+    is safe to re-run. A different question/scope under an existing
+    id is refused (first proposal wins, never re-scoped)."""
+    now = _coerce_now(now)
+    p = _validate_proposal(proposal, now)
+
+    def builder(events):
+        st = decision_state(events).get(p["id"])
+        if st is not None and st["proposal"] is not None:
+            if _same_proposal(st["proposal"], p):
+                return [], st["proposal"]
+            raise DecisionError(
+                f"{p['id']!r} already proposed with a different "
+                f"question/scope; refusing to re-scope", 4)
+        return [p], lambda stored: stored[0]
+
+    return _transact(path, builder)
+
+
+def propose_from_checkin(path, checkins, lane, now=None,
+                         expected_question_hash=None):
+    """Record the synthesized needs_human ask for agent/lane as a
+    real proposal, so act can settle it. The question is read from
+    the latest check-in at record time and, when the card passes
+    expected_question_hash, must still match what the human saw.
+    Re-asking the same lane later (new check-in ts) mints a versioned
+    id (checkin:agent/lane#2, ...) instead of resurrecting the old
+    decided proposal; re-running for the same check-in is idempotent.
+    checkins may be a path or a list of rows."""
+    now = _coerce_now(now)
+    rows = read_rows(checkins) if isinstance(checkins, str) else checkins
+    r = latest_lanes(rows).get(lane)
+    if r is None or r.get("status") != "needs_human":
+        raise DecisionError(
+            f"{lane!r} is not currently needs_human; nothing to "
+            f"record", 4)
+    question = _checkin_ask(r, lane)
+    if expected_question_hash is not None \
+            and expected_question_hash != question_hash(question):
+        raise DecisionError(
+            f"{lane!r} ask changed since the card was shown "
+            f"(question hash mismatch); re-read the queue, do not "
+            f"decide an unseen question", 4)
+    checkin_ts = _ts(r, now)
+    expires = _num(r, "expires_ts")
+    if expires is None or expires <= now:
+        expires = now + 86400
+    base = {
+        "question": question,
+        "scope": f"check-in ask from {lane}; recorded from "
+                 f"needs_human check-in",
+        "options": [{"key": "done", "label": "Handled",
+                     "consequence": "lane may proceed", "default": True},
+                    {"key": "hold", "label": "Hold",
+                     "consequence": "lane stays waiting"}],
+        "class": "gate", "evidence": [f"checkin:{lane}"],
+        "agent": r.get("agent"), "lane": r.get("lane"),
+        "actor": lane, "expires_ts": int(expires),
+        "synthesized_from_checkin": lane, "checkin_ts": checkin_ts}
+    for f in ("cost_of_delay_per_hour", "deadline_ts", "value"):
+        if f in r:
+            base[f] = r[f]
+
+    def builder(events):
+        state = decision_state(events)
+        for st in state.values():
+            p0 = st["proposal"]
+            if p0 is not None \
+                    and p0.get("synthesized_from_checkin") == lane \
+                    and p0.get("checkin_ts") == checkin_ts \
+                    and p0.get("question") == question:
+                return [], p0  # same check-in: idempotent
+        did = f"checkin:{lane}"
+        n = 2
+        while did in state and state[did]["proposal"] is not None:
+            did = f"checkin:{lane}#{n}"
+            n += 1
+        p = _validate_proposal({**base, "id": did}, now)
+        return [p], lambda stored: stored[0]
+
+    return _transact(path, builder)
+
+
+# ------------------------------------------------------- ack/claim/snooze
+def _handling(path, did, event, actor, now, extra, idempotent=None):
+    if not _is_human_actor(actor):
+        raise DecisionError(
+            f"{event} actor must be human (a lane cannot ack/claim/"
+            f"snooze its own gate)", 4)
+
+    def builder(events):
+        st = decision_state(events).get(did)
+        if not st or st["proposal"] is None:
+            raise DecisionError(f"unknown decision {did!r}", 4)
+        if idempotent is not None:
+            existing = idempotent(st)
+            if existing is not None:
+                return [], existing
+        if st["phase"] != "proposed":
+            raise DecisionError(f"{did!r} already {st['phase']}", 4)
+        expires = _num(st["proposal"], "expires_ts")
+        if expires is not None and now >= expires:
+            raise DecisionError(f"{did!r} expired; re-propose", 4)
+        return [{"v": 1, "id": did, "event": event, "ts": now,
+                 "actor": actor, **extra,
+                 **_binding(st["proposal"])}], \
+            lambda stored: stored[0]
+
+    return _transact(path, builder, privileged=True)
+
+
+def ack_decision(path, did, actor="human", now=None, note=None):
+    """Acknowledge a pending decision. Never hides it; the first ack
+    is the MTTA ack and repeats are idempotent."""
+    now = _coerce_now(now)
+    extra = {"note": note} if note else {}
+    return _handling(path, did, "acknowledged", actor, now, extra,
+                     idempotent=lambda st: st["ack"])
+
+
+acknowledge = ack_decision
+
+
+def claim_decision(path, did, actor="human", now=None, until=None,
+                   hours=None):
+    """Claim a pending decision for a human. Never hides it. An
+    active claim by someone else refuses; the same actor re-claiming
+    is idempotent. Claim expiry is capped at 7d."""
+    now = _coerce_now(now)
+    if until is None and hours is not None:
+        until = now + int(hours * 3600)
+    if until is not None and not now < until <= now + MAX_CLAIM_SECONDS:
+        raise DecisionError("claim until must be within (now, now+7d]", 2)
+    extra = {"claim_until": int(until)} if until else {}
+
+    def idempotent(st):
+        claim = st["claim"]
+        if claim is None:
+            return None
+        claim_until = _num(claim, "claim_until")
+        active = claim_until is None or claim_until > now
+        if active and claim.get("actor") != actor:
+            raise DecisionError(
+                f"{did!r} already claimed by {claim.get('actor')!r}",
+                4)
+        return claim if active else None
+
+    return _handling(path, did, "claimed", actor, now, extra,
+                     idempotent=idempotent)
+
+
+def snooze_decision(path, did, actor="human", now=None, until=None,
+                    hours=None, reason=None, clear=False):
+    """Snooze a pending decision until a capped time (default 1h,
+    max 7d): the queue defers it, the log keeps it, expiry still
+    applies. clear=True unsnoozes. Re-snoozing updates the time."""
+    now = _coerce_now(now)
+    if clear:
+        until = now
+    elif until is None:
+        until = now + int((hours if hours is not None else 1) * 3600)
+    if not now <= until <= now + MAX_SNOOZE_SECONDS:
+        raise DecisionError("snooze until must be within "
+                            "[now, now+7d]", 2)
+    extra = {"snooze_until": int(until)}
+    if reason:
+        extra["reason"] = reason
+
+    def idempotent(st):
+        snooze = st["snooze"]
+        if snooze is not None \
+                and _num(snooze, "snooze_until") == until:
+            return snooze
+        return None
+
+    return _handling(path, did, "snoozed", actor, now, extra,
+                     idempotent=idempotent)
+
+
+def mtta(events, now=None):
+    """Mean/median time to acknowledge: proposal ts -> first valid
+    ack ts, per decision. Unacked pending items are counted with
+    their oldest age; absent acks report None, never zero."""
+    now = _coerce_now(now)
+    state = decision_state(events)
+    durations, unacked_ages = [], []
+    for st in state.values():
+        p = st["proposal"]
+        if p is None:
+            continue
+        if st["ack"] is not None:
+            ack_ts, prop_ts = _ts(st["ack"]), _num(p, "ts")
+            if prop_ts is not None and prop_ts <= ack_ts <= now:
+                durations.append(ack_ts - prop_ts)
+        elif st["phase"] == "proposed":
+            expires = _num(p, "expires_ts")
+            if expires is None or now < expires:
+                unacked_ages.append(max(0, now - _ts(p, now)))
+    durations.sort()
+    n = len(durations)
+    median = None
+    if n:
+        median = durations[n // 2] if n % 2 else \
+            (durations[n // 2 - 1] + durations[n // 2]) / 2
+    return {"acked": n,
+            "mean_seconds": round(sum(durations) / n, 2) if n else None,
+            "median_seconds": median,
+            "min_seconds": durations[0] if n else None,
+            "max_seconds": durations[-1] if n else None,
+            "unacked_pending": len(unacked_ages),
+            "oldest_unacked_seconds": max(unacked_ages)
+                                      if unacked_ages else None,
+            "label": "proposal ts to first ack ts; unacked pending "
+                     "counted separately, never as zero"}
 
 
 # ---------------------------------------------------------------- act
@@ -1701,6 +2921,53 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True)
     q = sub.add_parser("queue"); q.add_argument("--limit", type=int)
+    q.add_argument("--include-snoozed", action="store_true")
+    pr = sub.add_parser("propose",
+                        help="record a proposal (idempotent for the "
+                             "exact same id/question/scope), or record "
+                             "a needs_human check-in ask with "
+                             "--from-checkin agent/lane")
+    pr.add_argument("--id"); pr.add_argument("--question")
+    pr.add_argument("--scope"); pr.add_argument("--agent")
+    pr.add_argument("--lane"); pr.add_argument("--actor")
+    pr.add_argument("--class", dest="cls", default="gate",
+                    choices=("gate", "choice", "auto"))
+    pr.add_argument("--option", action="append", default=[],
+                    help="key|label|consequence (repeatable; first "
+                         "is the default)")
+    pr.add_argument("--evidence", action="append", default=[])
+    pr.add_argument("--expires-ts", type=int)
+    pr.add_argument("--expires-in", type=int,
+                    help="seconds from now (default 86400)")
+    pr.add_argument("--deadline-ts", type=int)
+    pr.add_argument("--cost-of-delay-per-hour", type=float)
+    pr.add_argument("--action")
+    pr.add_argument("--action-params-json")
+    pr.add_argument("--attempt", type=int)
+    pr.add_argument("--max-attempts", type=int)
+    pr.add_argument("--reversible", action="store_true")
+    pr.add_argument("--idempotent", action="store_true")
+    pr.add_argument("--outward", action="store_true",
+                    help="declare outward (auto proposals must not)")
+    pr.add_argument("--from-checkin", metavar="AGENT/LANE")
+    pr.add_argument("--expect-question-hash")
+    pr.add_argument("--print-id", action="store_true",
+                    help="print only the recorded proposal id")
+    for verb in ("ack", "claim", "snooze"):
+        hp = sub.add_parser(verb)
+        hp.add_argument("id"); hp.add_argument("--actor",
+                                               default="human")
+        if verb == "ack":
+            hp.add_argument("--note")
+        if verb == "claim":
+            hp.add_argument("--until", type=int)
+            hp.add_argument("--hours", type=float)
+        if verb == "snooze":
+            hp.add_argument("--until", type=int)
+            hp.add_argument("--hours", type=float)
+            hp.add_argument("--reason")
+            hp.add_argument("--clear", action="store_true")
+    sub.add_parser("mtta", help="mean/median time to acknowledge")
     sub.add_parser("critical-path")
     sub.add_parser("stall")
     sub.add_parser("budget")
@@ -1744,10 +3011,96 @@ def main(argv=None):
     try:
         events, checkins = read_rows(a.decisions), read_rows(a.checkins)
         if a.cmd == "queue":
-            items = queue(events, checkins, now, a.limit)
-            _emit(items, a.json, "\n".join(
+            items = queue(events, checkins, now, a.limit,
+                          include_snoozed=a.include_snoozed)
+            text = "\n".join(
                 f"{i['rank_position']}. [{i['class']}] {i['id']}: "
-                f"{i['question']}\n   {i['explain']}" for i in items))
+                f"{i['question']}\n   {i['explain']}" for i in items)
+            if a.limit is not None and len(items) >= a.limit:
+                total = len(queue(events, checkins, now,
+                                  include_snoozed=a.include_snoozed))
+                if total > len(items):
+                    text += (f"\n+{total - len(items)} more decisions "
+                             f"(showing {len(items)} of {total})")
+            _emit(items, a.json, text)
+        elif a.cmd == "propose":
+            if a.from_checkin:
+                row = propose_from_checkin(
+                    a.decisions, checkins, a.from_checkin, now=now,
+                    expected_question_hash=a.expect_question_hash)
+            else:
+                if not a.id or not a.question or not a.scope:
+                    raise DecisionError(
+                        "propose needs --id, --question, --scope "
+                        "(or --from-checkin agent/lane)", 2)
+                options = []
+                for raw in a.option:
+                    parts = raw.split("|")
+                    options.append({
+                        "key": parts[0],
+                        "label": parts[1] if len(parts) > 1 else parts[0],
+                        "consequence": parts[2] if len(parts) > 2 else "",
+                        **({"default": True} if not options else {})})
+                if not options:
+                    options = [{"key": "yes", "label": "Yes",
+                                "consequence": "proceed",
+                                "default": True},
+                               {"key": "no", "label": "No",
+                                "consequence": "do not proceed"}]
+                proposal = {
+                    "id": a.id, "question": a.question,
+                    "scope": a.scope, "options": options,
+                    "class": a.cls, "evidence": a.evidence,
+                    "expires_ts": a.expires_ts if a.expires_ts
+                                  else now + (a.expires_in or 86400)}
+                for key, val in (("agent", a.agent), ("lane", a.lane),
+                                 ("actor", a.actor),
+                                 ("deadline_ts", a.deadline_ts),
+                                 ("cost_of_delay_per_hour",
+                                  a.cost_of_delay_per_hour),
+                                 ("action", a.action),
+                                 ("attempt", a.attempt),
+                                 ("max_attempts", a.max_attempts)):
+                    if val is not None:
+                        proposal[key] = val
+                if a.action_params_json:
+                    try:
+                        proposal["action_params"] = _loads_strict(
+                            a.action_params_json)
+                    except Exception as e:
+                        raise DecisionError(
+                            f"--action-params-json is not valid "
+                            f"JSON: {e}", 2)
+                if a.cls == "auto":
+                    proposal.update({
+                        "reversible": bool(a.reversible),
+                        "idempotent": bool(a.idempotent),
+                        "outward": bool(a.outward)})
+                row = propose(a.decisions, proposal, now=now)
+            if a.print_id and not a.json:
+                print(row["id"])
+            else:
+                _emit(row, a.json)
+        elif a.cmd == "ack":
+            _emit(ack_decision(a.decisions, a.id, actor=a.actor,
+                               now=now, note=a.note), a.json)
+        elif a.cmd == "claim":
+            _emit(claim_decision(a.decisions, a.id, actor=a.actor,
+                                 now=now, until=a.until,
+                                 hours=a.hours), a.json)
+        elif a.cmd == "snooze":
+            _emit(snooze_decision(a.decisions, a.id, actor=a.actor,
+                                  now=now, until=a.until,
+                                  hours=a.hours, reason=a.reason,
+                                  clear=a.clear), a.json)
+        elif a.cmd == "mtta":
+            m = mtta(events, now)
+            _emit(m, a.json,
+                  f"MTTA mean={m['mean_seconds']}s "
+                  f"median={m['median_seconds']}s acked={m['acked']} "
+                  f"unacked_pending={m['unacked_pending']} "
+                  f"oldest_unacked={m['oldest_unacked_seconds']}s "
+                  f"({m['label']})")
         elif a.cmd == "critical-path":
             cp = critical_path(checkins)
             _emit(cp, a.json, "CYCLE " + " -> ".join(cp["cycle"])
